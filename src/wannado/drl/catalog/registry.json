@@ -590,11 +590,11 @@
       "env_modalities": [
         "multi_agent"
       ],
-      "supports_action_mask": false,
+      "supports_action_mask": true,
       "supports_recurrent": false,
       "parent_id": "vdn",
-      "diff_from_parent": "Replaces additive Q_tot sum with state-conditioned non-negative hypernetwork mixing.",
-      "summary_plain": "Gold-standard off-policy cooperative MARL using a monotonic mixing hypernetwork driven by global state.",
+      "diff_from_parent": "Replaces additive Q_tot sum with state-conditioned non-negative hypernetwork mixing and masked Bellman updates.",
+      "summary_plain": "Gold-standard off-policy cooperative MARL using a monotonic mixing hypernetwork driven by global state with action masking.",
       "when_to_use": "Cooperative discrete multi-agent tasks with global state available during training.",
       "when_not_to_use": "Continuous multi-agent actions (`maddpg`), mixed competitive tasks (`mappo`), or non-monotonic coordination.",
       "hyperparam_intuition": {
@@ -635,11 +635,11 @@
       "env_modalities": [
         "multi_agent"
       ],
-      "supports_action_mask": false,
+      "supports_action_mask": true,
       "supports_recurrent": false,
       "parent_id": "dqn",
-      "diff_from_parent": "Decomposes team Q_tot as sum_i Q_i(o_i, a_i) across decentralized discrete agents.",
-      "summary_plain": "Teaches cooperative multi-agent teams by splitting team rewards across agents additively.",
+      "diff_from_parent": "Decomposes team Q_tot as sum_i Q_i(o_i, a_i) across decentralized discrete agents with action masking.",
+      "summary_plain": "Teaches cooperative multi-agent teams by splitting team rewards across agents additively with action masks.",
       "when_to_use": "Cooperative discrete multi-agent games as a clean baseline before trying `qmix` or `mappo`.",
       "when_not_to_use": "Non-additive coordination requiring global context (`qmix`), continuous actions (`maddpg`), or competitive games (`mappo`).",
       "hyperparam_intuition": {
@@ -680,20 +680,21 @@
       "env_modalities": [
         "multi_agent"
       ],
-      "supports_action_mask": false,
+      "supports_action_mask": true,
       "supports_recurrent": false,
       "parent_id": "ppo",
-      "diff_from_parent": "Pairs decentralized local-observation actors with a centralized global-state critic under CTDE.",
-      "summary_plain": "Gold-standard on-policy MARL algorithm; easy to tune and handles both discrete and continuous multi-agent teams.",
+      "diff_from_parent": "Pairs decentralized local-observation actors (with action masks & optional unshared parameters) with centralized ValueNorm critic under CTDE.",
+      "summary_plain": "Gold-standard on-policy MARL algorithm with per-agent action masking, ValueNorm critic targets, and optional unshared actor parameters.",
       "when_to_use": "Cooperative or mixed multi-agent tasks when simulator steps are fast and stability matters.",
       "when_not_to_use": "Ultra-slow simulators requiring replay reuse (`qmix`/`maddpg`) or single-agent tasks (`ppo`).",
       "hyperparam_intuition": {
         "clip_coef": "PPO policy trust-region clip width.",
         "n_steps": "Joint steps collected per rollout update.",
-        "share_parameters": "Share actor weights across homogeneous agents (with one-hot ID) for faster convergence."
+        "share_parameters": "Share actor weights across homogeneous agents (with one-hot ID) or use independent actors for heterogeneous roles.",
+        "normalize_value": "Standardize centralized Critic return targets dynamically (PopArt / ValueNorm style)."
       },
       "extension_hooks": [
-        "Disable `share_parameters` for heterogeneous agent action/observation roles",
+        "Set `share_parameters=False` for heterogeneous agent action/observation roles",
         "Add agent-specific local + global state concatenation in centralized critic"
       ],
       "module_path": "wannado.drl.algos.multi_agent.mappo_yu2022",

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
@@ -1195,7 +1197,8 @@ class MultiAgentEnvAdapter:
         self.agents: list[str] = list(agents)
         self.num_agents = len(self.agents)
 
-        obs0, _ = self._raw_reset(seed=0)
+        self.saw_action_mask = False
+        obs0, info0 = self._raw_reset(seed=0)
         self._agent_obs_spaces: dict[str, Any] = {}
         per_agent_dims: list[int] = []
         for a in self.agents:
@@ -1207,8 +1210,13 @@ class MultiAgentEnvAdapter:
                     sp_a = self.raw_env.observation_space
             elif hasattr(self.raw_env, "observation_spaces") and isinstance(self.raw_env.observation_spaces, dict):
                 sp_a = self.raw_env.observation_spaces.get(a)
+            if _is_dict_space(sp_a) and "observation" in getattr(sp_a, "spaces", {}) and "action_mask" in getattr(sp_a, "spaces", {}):
+                sp_a = sp_a.spaces["observation"]
             self._agent_obs_spaces[a] = sp_a
-            per_agent_dims.append(_infer_flat_obs_dim(sp_a, obs0.get(a)))
+            raw_o_a = obs0.get(a)
+            if isinstance(raw_o_a, dict) and "observation" in raw_o_a and "action_mask" in raw_o_a:
+                raw_o_a = raw_o_a["observation"]
+            per_agent_dims.append(_infer_flat_obs_dim(sp_a, raw_o_a))
         self.per_agent_obs_dims: dict[str, int] = dict(zip(self.agents, per_agent_dims, strict=False))
         self.obs_dim = max(per_agent_dims) if per_agent_dims else 0
 
@@ -1236,13 +1244,52 @@ class MultiAgentEnvAdapter:
             self.state_dim = self.obs_dim * self.num_agents
             self._has_state_method = False
 
+        if self._extract_agent_action_masks(obs0, info0) is not None:
+            self.saw_action_mask = True
+
     def _pad_agent_obs(self, raw_obs: Any, agent: str) -> np.ndarray:
+        if isinstance(raw_obs, dict) and "observation" in raw_obs and "action_mask" in raw_obs:
+            raw_obs = raw_obs["observation"]
         vec = _flatten_obs(raw_obs, self._agent_obs_spaces.get(agent))
         if vec.shape[0] < self.obs_dim:
             vec = np.pad(vec, (0, self.obs_dim - vec.shape[0]), mode="constant")
         elif vec.shape[0] > self.obs_dim:
             vec = vec[: self.obs_dim]
         return vec.astype(np.float32, copy=False)
+
+    def _extract_agent_action_masks(
+        self, raw_obs: dict[str, Any], raw_info: dict[str, Any]
+    ) -> dict[str, np.ndarray] | None:
+        if not self.is_discrete:
+            return None
+        masks: dict[str, np.ndarray] = {}
+        info_masks = raw_info.get("action_masks") if isinstance(raw_info, dict) else None
+        for a in self.agents:
+            m_a: Any = None
+            if isinstance(info_masks, dict) and a in info_masks:
+                m_a = info_masks[a]
+            elif isinstance(raw_info, dict) and isinstance(raw_info.get(a), dict):
+                ag_i = raw_info[a]
+                m_a = ag_i.get("action_mask", ag_i.get("avail_actions"))
+            elif isinstance(raw_obs.get(a), dict) and "action_mask" in raw_obs[a]:
+                m_a = raw_obs[a]["action_mask"]
+            else:
+                fn = getattr(self.raw_env, "action_masks", None) or getattr(self.raw_env, "avail_actions", None)
+                if callable(fn):
+                    try:
+                        m_a = fn(a)
+                    except TypeError:
+                        m_all = fn()
+                        if isinstance(m_all, dict):
+                            m_a = m_all.get(a)
+            if m_a is not None:
+                masks[a] = np.asarray(m_a, dtype=np.bool_).reshape(self.action_dim)
+        if not masks:
+            return None
+        self.saw_action_mask = True
+        for a in self.agents:
+            masks.setdefault(a, np.ones(self.action_dim, dtype=np.bool_))
+        return masks
 
     def _get_action_space(self, agent: str) -> Any:
         sp = getattr(self.raw_env, "action_space", None)
@@ -1273,7 +1320,11 @@ class MultiAgentEnvAdapter:
         obs_dict = {a: self._pad_agent_obs(raw_obs[a], a) for a in self.agents if a in raw_obs}
         for a in self.agents:
             obs_dict.setdefault(a, np.zeros((self.obs_dim,), dtype=np.float32))
-        return obs_dict, self._global_state(obs_dict), info
+        out_info = dict(info)
+        masks = self._extract_agent_action_masks(raw_obs, out_info)
+        if masks is not None:
+            out_info["action_masks"] = masks
+        return obs_dict, self._global_state(obs_dict), out_info
 
     def step(
         self,
@@ -1303,7 +1354,11 @@ class MultiAgentEnvAdapter:
         rew_dict = {a: float(rewards.get(a, 0.0)) for a in self.agents}
         term_dict = {a: bool(terms.get(a, False)) for a in self.agents}
         trunc_dict = {a: bool(truncs.get(a, False)) for a in self.agents}
-        return obs_dict, rew_dict, term_dict, trunc_dict, self._global_state(obs_dict), dict(infos)
+        out_info = dict(infos) if isinstance(infos, dict) else {}
+        masks = self._extract_agent_action_masks(raw_obs, out_info)
+        if masks is not None:
+            out_info["action_masks"] = masks
+        return obs_dict, rew_dict, term_dict, trunc_dict, self._global_state(obs_dict), out_info
 
 
 @dataclass
@@ -1321,6 +1376,9 @@ class SequenceTaskEnv:
     sample_prompts_fn: Callable[[int, np.random.Generator], np.ndarray] | None = None
     score_sequence_fn: Callable[[np.ndarray, np.ndarray], tuple[float, dict[str, float]]] | None = None
     tool_step_fn: Callable[[np.ndarray, list[int]], tuple[list[int] | None, float]] | None = None
+    tool_trigger_token_id: int | None = None
+    pad_token_id: int | None = None
+    max_tool_calls: int = 2
     task_name: str = "VerifiableSequenceTask"
 
     def sample_prompts(self, batch_size: int, rng: np.random.Generator) -> np.ndarray:
@@ -1568,4 +1626,187 @@ class OfflineTransitionDataset:
             action_high=env.action_high,
             extra=extra,
             obs_spec=env.obs_spec,
+        )
+
+    def save(self, path: str | Path) -> Path:
+        """Persist dataset safely to compressed ``.npz`` without Python pickles (loadable with ``allow_pickle=False``)."""
+        out = Path(path)
+        if out.suffix.lower() != ".npz":
+            out = out.with_suffix(".npz")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        arrays: dict[str, np.ndarray] = {
+            "actions": np.asarray(self.actions),
+            "rewards": np.asarray(self.rewards, dtype=np.float32),
+            "terminateds": np.asarray(self.terminateds, dtype=np.float32),
+        }
+        obs_is_dict = isinstance(self.obs, dict)
+        obs_keys: list[str] = []
+        if obs_is_dict:
+            obs_keys = list(self.obs.keys())
+            for k in obs_keys:
+                arrays[f"obs__{k}"] = np.asarray(self.obs[k])
+                arrays[f"next_obs__{k}"] = np.asarray(self.next_obs[k])
+        else:
+            arrays["obs"] = np.asarray(self.obs)
+            arrays["next_obs"] = np.asarray(self.next_obs)
+
+        extra_array_keys: list[str] = []
+        non_array_extra: dict[str, Any] = {}
+        for k, v in self.extra.items():
+            if isinstance(v, np.ndarray):
+                arrays[f"extra__{k}"] = v
+                extra_array_keys.append(str(k))
+            else:
+                try:
+                    json.dumps(v)
+                    non_array_extra[str(k)] = v
+                except TypeError:
+                    non_array_extra[str(k)] = str(v)
+
+        meta = {
+            "format": "wannado_drl_offline_dataset_v1",
+            "is_discrete": bool(self.is_discrete),
+            "action_dim": int(self.action_dim),
+            "action_low": self.action_low.tolist() if self.action_low is not None else None,
+            "action_high": self.action_high.tolist() if self.action_high is not None else None,
+            "obs_is_dict": obs_is_dict,
+            "obs_keys": obs_keys,
+            "extra_array_keys": extra_array_keys,
+            "non_array_extra": non_array_extra,
+            "obs_spec": self.obs_spec.to_dict() if self.obs_spec is not None else None,
+        }
+        arrays["__meta_json__"] = np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
+        np.savez_compressed(out, **arrays)  # type: ignore[arg-type]
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> OfflineTransitionDataset:
+        """Load an ``OfflineTransitionDataset`` safely from ``.npz`` with ``allow_pickle=False``."""
+        in_path = Path(path)
+        with np.load(in_path, allow_pickle=False) as zf:
+            meta_bytes = zf["__meta_json__"].tobytes()
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if meta.get("obs_is_dict"):
+                obs_data: Any = {k: zf[f"obs__{k}"] for k in meta.get("obs_keys", [])}
+                next_obs_data: Any = {k: zf[f"next_obs__{k}"] for k in meta.get("obs_keys", [])}
+            else:
+                obs_data = zf["obs"]
+                next_obs_data = zf["next_obs"]
+
+            extra: dict[str, Any] = dict(meta.get("non_array_extra", {}))
+            for k in meta.get("extra_array_keys", []):
+                extra[k] = zf[f"extra__{k}"]
+
+            obs_spec = ObsSpec.from_dict(meta["obs_spec"]) if meta.get("obs_spec") is not None else None
+            a_low = np.asarray(meta["action_low"], dtype=np.float32) if meta.get("action_low") is not None else None
+            a_high = np.asarray(meta["action_high"], dtype=np.float32) if meta.get("action_high") is not None else None
+            return cls(
+                obs=obs_data,
+                actions=zf["actions"],
+                rewards=zf["rewards"],
+                next_obs=next_obs_data,
+                terminateds=zf["terminateds"],
+                is_discrete=bool(meta["is_discrete"]),
+                action_dim=int(meta["action_dim"]),
+                action_low=a_low,
+                action_high=a_high,
+                extra=extra,
+                obs_spec=obs_spec,
+            )
+
+    @classmethod
+    def from_d4rl(
+        cls,
+        d4rl_dict: Mapping[str, Any],
+        *,
+        action_low: Any | None = None,
+        action_high: Any | None = None,
+    ) -> OfflineTransitionDataset:
+        """Construct directly from a D4RL-formatted transition dictionary (zero D4RL import required)."""
+        obs = d4rl_dict["observations"]
+        acts = np.asarray(d4rl_dict["actions"])
+        rews = np.asarray(d4rl_dict["rewards"], dtype=np.float32).reshape(-1)
+        terms = np.asarray(d4rl_dict["terminals"], dtype=np.float32).reshape(-1)
+        timeouts = np.asarray(d4rl_dict.get("timeouts", np.zeros_like(terms)), dtype=np.float32).reshape(-1)
+        n = rews.shape[0]
+
+        if "next_observations" in d4rl_dict and d4rl_dict["next_observations"] is not None:
+            next_obs = d4rl_dict["next_observations"]
+        else:
+            obs_arr = np.asarray(obs)
+            next_obs = np.concatenate([obs_arr[1:], obs_arr[-1:]], axis=0)
+
+        ep_ids = np.zeros(n, dtype=np.int64)
+        cur_ep = 0
+        for i in range(n):
+            ep_ids[i] = cur_ep
+            if terms[i] > 0.5 or timeouts[i] > 0.5:
+                cur_ep += 1
+
+        extra: dict[str, Any] = {"truncateds": timeouts}
+        if "infos/action_log_probs" in d4rl_dict:
+            extra["behavior_probs"] = np.exp(np.asarray(d4rl_dict["infos/action_log_probs"], dtype=np.float32))
+        return cls.from_arrays(
+            obs=obs,
+            actions=acts,
+            rewards=rews,
+            next_obs=next_obs,
+            terminateds=terms,
+            action_low=action_low,
+            action_high=action_high,
+            episode_ids=ep_ids,
+            extra=extra,
+        )
+
+    @classmethod
+    def from_minari(cls, minari_dataset: Any) -> OfflineTransitionDataset:
+        """Construct from any Minari ``MinariDataset`` or iterable of episodes (zero Minari import required)."""
+        ep_iter = minari_dataset.iterate_episodes() if hasattr(minari_dataset, "iterate_episodes") else iter(minari_dataset)
+        obs_parts: list[Any] = []
+        next_parts: list[Any] = []
+        act_parts: list[np.ndarray] = []
+        rew_parts: list[np.ndarray] = []
+        term_parts: list[np.ndarray] = []
+        trunc_parts: list[np.ndarray] = []
+        ep_id_parts: list[np.ndarray] = []
+
+        for ep_idx, ep in enumerate(ep_iter):
+            ep_obs = ep.observations
+            ep_act = np.asarray(ep.actions)
+            ep_rew = np.asarray(ep.rewards, dtype=np.float32).reshape(-1)
+            t_len = int(ep_rew.shape[0])
+            ep_term = np.asarray(getattr(ep, "terminations", getattr(ep, "terminateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)[:t_len]
+            ep_trunc = np.asarray(getattr(ep, "truncations", getattr(ep, "truncateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)[:t_len]
+
+            if isinstance(ep_obs, dict):
+                obs_parts.append({k: np.asarray(v)[:t_len] for k, v in ep_obs.items()})
+                next_parts.append({k: np.asarray(v)[1 : t_len + 1] if len(v) > t_len else np.asarray(v)[:t_len] for k, v in ep_obs.items()})
+            else:
+                arr = np.asarray(ep_obs)
+                obs_parts.append(arr[:t_len])
+                next_parts.append(arr[1 : t_len + 1] if arr.shape[0] > t_len else np.concatenate([arr[1:], arr[-1:]], axis=0)[:t_len])
+            act_parts.append(ep_act[:t_len])
+            rew_parts.append(ep_rew)
+            term_parts.append(ep_term)
+            trunc_parts.append(ep_trunc)
+            ep_id_parts.append(np.full(t_len, ep_idx, dtype=np.int64))
+
+        if not rew_parts:
+            raise ValueError("Minari dataset yielded zero episodes.")
+
+        if isinstance(obs_parts[0], dict):
+            obs_all: Any = {k: np.concatenate([p[k] for p in obs_parts], axis=0) for k in obs_parts[0]}
+            next_all: Any = {k: np.concatenate([p[k] for p in next_parts], axis=0) for k in next_parts[0]}
+        else:
+            obs_all = np.concatenate(obs_parts, axis=0)
+            next_all = np.concatenate(next_parts, axis=0)
+
+        return cls.from_arrays(
+            obs=obs_all,
+            actions=np.concatenate(act_parts, axis=0),
+            rewards=np.concatenate(rew_parts, axis=0),
+            next_obs=next_all,
+            terminateds=np.concatenate(term_parts, axis=0),
+            episode_ids=np.concatenate(ep_id_parts, axis=0),
+            extra={"truncateds": np.concatenate(trunc_parts, axis=0)},
         )

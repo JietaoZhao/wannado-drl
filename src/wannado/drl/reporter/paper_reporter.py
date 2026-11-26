@@ -715,6 +715,10 @@ def evaluate_drl_suite(
                     r.train_diagnostics["ope_fqe_value"] = float(ope["fqe"]["fqe_initial_value"])
                     r.train_diagnostics["ope_fqe_cvar_05"] = float(ope["fqe"]["fqe_cvar_alpha"])
                     r.train_diagnostics["ope_wis_return"] = float(ope["wis"]["wis_return"])
+                    r.train_diagnostics["ope_wdr_return"] = float(ope["wdr"]["wdr_return"])
+                    r.train_diagnostics["ope_hcope_lcb_95"] = float(ope["hcope_lcb_95"])
+                    r.train_diagnostics["ope_ess_fraction"] = float(ope["wdr"]["ess_fraction"])
+                    r.train_diagnostics["ope_ood_zscore"] = float(ope["ood_audit"]["ood_zscore"])
                     r.train_diagnostics["ope_behavior_return"] = float(ope["behavior_return"])
                     r.extra["ope"] = ope
                     eval_vals.append(float(ope["primary_ope_value"]))

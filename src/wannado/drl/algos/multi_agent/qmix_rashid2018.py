@@ -8,7 +8,7 @@ Original single-file modular implementation for wannado-drl.
 - Key Diff      : Replaces VDN's rigid additive sum with a state-conditioned hypernetwork
                   mixer whose weights are constrained >= 0 via abs(), guaranteeing IGM
                   consistency (argmax_a Q_tot == (argmax_{a_1} Q_1, ..., argmax_{a_N} Q_N))
-                  while capturing rich non-linear team coordination.
+                  and respecting per-agent invalid action masks cleanly.
 - Extension Hook [AI-Prompt Hook]:
     1. Switch to on-policy CTDE actor-critic -> `mappo`.
 """
@@ -23,9 +23,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from wannado.drl.core.checkpoint import MARLPolicyBundle
 from wannado.drl.core.networks import QMixMixer, QNetwork
+from wannado.drl.core.provenance import resolve_run_optimizations
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import eval_mode, hard_update, resolve_device, set_global_seed
+from wannado.drl.core.utils import hard_update, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import MultiAgentEnvAdapter
 from wannado.drl.mdp.baselines import evaluate_marl_episodes
 
@@ -39,11 +41,11 @@ META = AlgoMeta(
     sample_efficiency="high",
     action_spaces=("multi_agent_discrete",),
     env_modalities=("multi_agent",),
-    supports_action_mask=False,
+    supports_action_mask=True,
     supports_recurrent=False,
     parent_id="vdn",
-    diff_from_parent="Replaces additive Q_tot sum with state-conditioned non-negative hypernetwork mixing.",
-    summary_plain="Gold-standard off-policy cooperative MARL using a monotonic mixing hypernetwork driven by global state.",
+    diff_from_parent="Replaces additive Q_tot sum with state-conditioned non-negative hypernetwork mixing and masked Bellman updates.",
+    summary_plain="Gold-standard off-policy cooperative MARL using a monotonic mixing hypernetwork driven by global state with action masking.",
     when_to_use="Cooperative discrete multi-agent tasks with global state available during training.",
     when_not_to_use="Continuous multi-agent actions (`maddpg`), mixed competitive tasks (`mappo`), or non-monotonic coordination.",
     hyperparam_intuition={
@@ -103,11 +105,22 @@ def _add_agent_id(obs_dict: dict[str, np.ndarray], agents: list[str]) -> np.ndar
     return np.stack([np.concatenate([obs_dict[a], eye[i]]) for i, a in enumerate(agents)], axis=0)
 
 
+def _stack_masks(info: dict[str, Any] | None, agents: list[str], action_dim: int) -> tuple[np.ndarray, bool]:
+    if isinstance(info, dict) and isinstance(info.get("action_masks"), dict):
+        am = info["action_masks"]
+        arr = np.stack(
+            [np.asarray(am.get(a, np.ones(action_dim, dtype=np.bool_)), dtype=np.bool_).reshape(action_dim) for a in agents],
+            axis=0,
+        )
+        return arr, True
+    return np.ones((len(agents), action_dim), dtype=np.bool_), False
+
+
 def train_qmix(
     env_or_adapter: Any,
     config: QMIXConfig | None = None,
 ) -> TrainResult:
-    """Train QMIX on cooperative multi-agent discrete environments."""
+    """Train QMIX on cooperative multi-agent discrete environments with per-agent action masking."""
     cfg = config or QMIXConfig()
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
@@ -135,30 +148,45 @@ def train_qmix(
     buf_act = np.zeros((cap, env.num_agents), dtype=np.int64)
     buf_rew = np.zeros((cap,), dtype=np.float32)
     buf_term = np.zeros((cap,), dtype=np.float32)
+    buf_next_masks = np.ones((cap, env.num_agents, env.action_dim), dtype=np.bool_)
     ptr, size = 0, 0
 
     t0 = time.perf_counter()
-    obs_dict, g_state, _ = env.reset(seed=cfg.seed)
+    obs_dict, g_state, info = env.reset(seed=cfg.seed)
     obs_arr = _add_agent_id(obs_dict, env.agents)
     ep_ret, ep_idx = 0.0, 0
+    saw_action_mask = False
     learning_curve: list[dict[str, float]] = []
     losses: list[float] = []
 
     for step in range(1, cfg.total_timesteps + 1):
         decay = max(1.0, cfg.exploration_fraction * cfg.total_timesteps)
         eps = max(cfg.eps_end, cfg.eps_start - (step / decay) * (cfg.eps_start - cfg.eps_end))
+        mask_arr, has_m = _stack_masks(info, env.agents, env.action_dim)
+        if has_m:
+            saw_action_mask = True
+
         if float(rng.random()) < eps:
-            acts_arr = rng.integers(0, env.action_dim, size=env.num_agents)
+            acts_arr = np.array(
+                [int(rng.choice(np.flatnonzero(mask_arr[i]))) if np.any(mask_arr[i]) else int(rng.integers(0, env.action_dim)) for i in range(env.num_agents)],
+                dtype=np.int64,
+            )
         else:
             with torch.no_grad():
-                acts_arr = q_net(torch.as_tensor(obs_arr, device=dev, dtype=torch.float32)).argmax(dim=1).cpu().numpy()
+                qv = q_net(torch.as_tensor(obs_arr, device=dev, dtype=torch.float32))
+                if has_m:
+                    qv = qv.masked_fill(~torch.as_tensor(mask_arr, device=dev, dtype=torch.bool), -1e9)
+                acts_arr = qv.argmax(dim=1).cpu().numpy()
 
         act_dict = {a: int(acts_arr[i]) for i, a in enumerate(env.agents)}
-        next_dict, rew_dict, term_dict, trunc_dict, next_state, _ = env.step(act_dict)
+        next_dict, rew_dict, term_dict, trunc_dict, next_state, next_info = env.step(act_dict)
         team_rew = float(np.mean(list(rew_dict.values())))
         any_term = any(term_dict.values())
         any_trunc = any(trunc_dict.values())
         next_arr = _add_agent_id(next_dict, env.agents)
+        next_mask_arr, n_has_m = _stack_masks(next_info, env.agents, env.action_dim)
+        if n_has_m:
+            saw_action_mask = True
 
         buf_obs[ptr] = obs_arr
         buf_next[ptr] = next_arr
@@ -167,6 +195,7 @@ def train_qmix(
         buf_act[ptr] = acts_arr
         buf_rew[ptr] = team_rew
         buf_term[ptr] = float(any_term)
+        buf_next_masks[ptr] = next_mask_arr
         ptr = (ptr + 1) % cap
         size = min(size + 1, cap)
         ep_ret += team_rew
@@ -175,12 +204,13 @@ def train_qmix(
             ep_idx += 1
             if ep_idx % 5 == 0 or step == cfg.total_timesteps:
                 learning_curve.append({"step": float(step), "episode_return": float(ep_ret)})
-            obs_dict, g_state, _ = env.reset(seed=cfg.seed + ep_idx)
+            obs_dict, g_state, info = env.reset(seed=cfg.seed + ep_idx)
             obs_arr = _add_agent_id(obs_dict, env.agents)
             ep_ret = 0.0
         else:
             obs_arr = next_arr
             g_state = next_state
+            info = next_info
 
         if step >= cfg.learning_starts and size >= cfg.batch_size:
             idx = rng.integers(0, size, size=cfg.batch_size)
@@ -191,6 +221,7 @@ def train_qmix(
             b_a = torch.as_tensor(buf_act[idx], device=dev)
             b_r = torch.as_tensor(buf_rew[idx], device=dev)
             b_t = torch.as_tensor(buf_term[idx], device=dev)
+            b_nm = torch.as_tensor(buf_next_masks[idx], device=dev, dtype=torch.bool)
 
             # [AI-Prompt Hook]: Monotonic hypernetwork mixes per-agent Q_i conditioned on global state.
             q_all = q_net(b_o.view(-1, in_dim)).view(cfg.batch_size, env.num_agents, env.action_dim)
@@ -198,7 +229,11 @@ def train_qmix(
             q_tot = mixer(q_chosen, b_s)
 
             with torch.no_grad():
-                nq_max = target_net(b_no.view(-1, in_dim)).view(cfg.batch_size, env.num_agents, env.action_dim).max(dim=2).values
+                nq_all = target_net(b_no.view(-1, in_dim)).view(cfg.batch_size, env.num_agents, env.action_dim)
+                has_v = b_nm.any(dim=2, keepdim=True)
+                safe_nm = torch.where(has_v, b_nm, torch.ones_like(b_nm))
+                nq_all = nq_all.masked_fill(~safe_nm, -1e9)
+                nq_max = nq_all.max(dim=2).values
                 nq_tot = target_mixer(nq_max, b_ns)
                 td_target = b_r + cfg.gamma * (1.0 - b_t) * nq_tot
 
@@ -213,23 +248,34 @@ def train_qmix(
             hard_update(q_net, target_net)
             hard_update(mixer, target_mixer)
 
-    def policy_fn(o_dict: dict[str, np.ndarray], _info: dict[str, Any] | None = None) -> dict[str, int]:
-        arr = _add_agent_id(o_dict, env.agents)
-        with eval_mode(q_net), torch.no_grad():
-            acts = q_net(torch.as_tensor(arr, device=dev, dtype=torch.float32)).argmax(dim=1).cpu().numpy()
-        return {a: int(acts[i]) for i, a in enumerate(env.agents)}
+    bundle = MARLPolicyBundle(
+        algo_id=META.id,
+        agents=env.agents,
+        obs_dim=env.obs_dim,
+        action_dim=env.action_dim,
+        is_discrete=True,
+        hidden_dims=cfg.hidden_dims,
+        share_parameters=True,
+        models={"q_net": q_net},
+        config=asdict(cfg),
+        device=dev,
+    )
 
-    eval_stats = evaluate_marl_episodes(env, policy_fn, num_episodes=cfg.eval_episodes, seed=cfg.seed + 10_000)
+    eval_stats = evaluate_marl_episodes(env, bundle, num_episodes=cfg.eval_episodes, seed=cfg.seed + 10_000)
+    cfg_dict = asdict(cfg)
+    opts = resolve_run_optimizations(META.id, config=cfg_dict, saw_action_mask=saw_action_mask)
 
     return TrainResult(
         algo_id=META.id,
         seed=cfg.seed,
         total_timesteps=cfg.total_timesteps,
         elapsed_seconds=time.perf_counter() - t0,
-        policy_fn=policy_fn,
+        policy_fn=bundle,
         model={"q_net": q_net, "mixer": mixer},
-        config=asdict(cfg),
+        config=cfg_dict,
         learning_curve=learning_curve,
         train_diagnostics={"mean_td_loss": float(np.mean(losses)) if losses else 0.0},
         eval_stats=eval_stats,
+        optimizations_used=[o.id for o in opts],
+        policy_bundle=bundle,
     )

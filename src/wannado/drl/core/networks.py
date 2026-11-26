@@ -1045,10 +1045,16 @@ class AutoregressiveSeqPolicy(nn.Module):
         embed_dim: int = 48,
         hidden_dim: int = 64,
         max_seq_len: int = 128,
+        num_layers: int = 1,
+        pad_token_id: int | None = None,
     ) -> None:
         super().__init__()
         self.vocab_size = vocab_size
         self.embed_dim = embed_dim
+        self.hidden_dim = hidden_dim
+        self.max_seq_len = max_seq_len
+        self.num_layers = max(1, int(num_layers))
+        self.pad_token_id = pad_token_id
         self.embed = nn.Embedding(vocab_size, embed_dim)
         self.pos_embed = nn.Embedding(max_seq_len, embed_dim)
         n_heads = 4 if embed_dim % 4 == 0 else (2 if embed_dim % 2 == 0 else 1)
@@ -1060,7 +1066,7 @@ class AutoregressiveSeqPolicy(nn.Module):
             batch_first=True,
             activation="gelu",
         )
-        self.encoder = nn.TransformerEncoder(layer, num_layers=1)
+        self.encoder = nn.TransformerEncoder(layer, num_layers=self.num_layers)
         self.ln = nn.LayerNorm(embed_dim)
         self.lm_head = nn.Linear(embed_dim, vocab_size)
 
@@ -1069,6 +1075,11 @@ class AutoregressiveSeqPolicy(nn.Module):
         pos = torch.arange(seq_len, device=input_ids.device).unsqueeze(0)
         x = self.embed(input_ids) + self.pos_embed(pos)
         causal_mask = nn.Transformer.generate_square_subsequent_mask(seq_len, device=input_ids.device)
+        if self.pad_token_id is not None:
+            pad_mask = input_ids == int(self.pad_token_id)
+            if bool(pad_mask.any()) and not bool(pad_mask.all(dim=1).any()):
+                out = self.encoder(x, mask=causal_mask, src_key_padding_mask=pad_mask)
+                return self.lm_head(self.ln(out))
         out = self.encoder(x, mask=causal_mask, is_causal=True)
         return self.lm_head(self.ln(out))
 

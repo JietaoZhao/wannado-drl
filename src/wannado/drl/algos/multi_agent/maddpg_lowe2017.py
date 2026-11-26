@@ -23,9 +23,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from wannado.drl.core.checkpoint import MARLPolicyBundle
 from wannado.drl.core.networks import DeterministicActor, build_mlp
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import eval_mode, hard_update, polyak_update, resolve_device, set_global_seed
+from wannado.drl.core.utils import hard_update, polyak_update, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import MultiAgentEnvAdapter
 from wannado.drl.mdp.baselines import evaluate_marl_episodes
 
@@ -219,21 +220,29 @@ def train_maddpg(
                 polyak_update(actors[i], target_actors[i], cfg.tau)
                 polyak_update(critics[i], target_critics[i], cfg.tau)
 
-    def policy_fn(o_dict: dict[str, np.ndarray], _info: dict[str, Any] | None = None) -> dict[str, np.ndarray]:
-        arr = np.stack([o_dict[a] for a in env.agents], axis=0)
-        with eval_mode(actors), torch.no_grad():
-            o_t = torch.as_tensor(arr, device=dev, dtype=torch.float32)
-            acts = torch.stack([actors[i](o_t[i : i + 1]).squeeze(0) for i in range(n_ag)], dim=0).cpu().numpy()
-        return {a: acts[i] for i, a in enumerate(env.agents)}
+    bundle = MARLPolicyBundle(
+        algo_id=META.id,
+        agents=env.agents,
+        obs_dim=env.obs_dim,
+        action_dim=env.action_dim,
+        is_discrete=False,
+        hidden_dims=cfg.hidden_dims,
+        share_parameters=False,
+        models={"actors": actors},
+        action_low=env.action_low,
+        action_high=env.action_high,
+        config=asdict(cfg),
+        device=dev,
+    )
 
-    eval_stats = evaluate_marl_episodes(env, policy_fn, num_episodes=cfg.eval_episodes, seed=cfg.seed + 10_000)
+    eval_stats = evaluate_marl_episodes(env, bundle, num_episodes=cfg.eval_episodes, seed=cfg.seed + 10_000)
 
     return TrainResult(
         algo_id=META.id,
         seed=cfg.seed,
         total_timesteps=cfg.total_timesteps,
         elapsed_seconds=time.perf_counter() - t0,
-        policy_fn=policy_fn,
+        policy_fn=bundle,
         model={"actors": actors, "critics": critics},
         config=asdict(cfg),
         learning_curve=learning_curve,
@@ -242,4 +251,5 @@ def train_maddpg(
             "max_q_value": float(max(q_hist, key=abs)) if q_hist else 0.0,
         },
         eval_stats=eval_stats,
+        policy_bundle=bundle,
     )

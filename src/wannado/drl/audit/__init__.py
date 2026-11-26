@@ -11,7 +11,9 @@ from wannado.drl.audit.probes import (
     MDPProbeReport,
     compute_action_saturation_rate,
     probe_transition_batch,
+    run_marl_probes,
     run_mdp_probes,
+    run_sequence_probes,
 )
 from wannado.drl.audit.rigor_auditor import RigorAuditReport, audit_drl_rigor
 
@@ -26,6 +28,8 @@ __all__ = [
     "evaluate_external_policy",
     "preflight_env",
     "probe_transition_batch",
+    "run_marl_probes",
     "run_mdp_probes",
+    "run_sequence_probes",
     "wrap_external_policy",
 ]

@@ -21,8 +21,17 @@ from wannado.drl.copilot import (
     recommend_algo_suite,
     scan_project,
 )
+from wannado.drl.deploy import export_policy_deployment
 from wannado.drl.mdp import audit_mdp_spec, build_mdp_archetype
-from wannado.drl.reporter import build_algo_config, evaluate_drl_suite, export_citations
+from wannado.drl.reporter import (
+    build_algo_config,
+    build_drl_dossier,
+    compare_drl_verdicts,
+    evaluate_drl_suite,
+    export_citations,
+    export_drl_sarif,
+)
+from wannado.drl.safety import evaluate_sim2real_envelope
 from wannado.drl.workspace import eject_algo, scaffold_lab
 
 
@@ -48,8 +57,14 @@ def verify_interface_gate(
     timesteps: int | None = None,
     eval_episodes: int = 10,
     out_dir: str | Path = "./drl_lab/outputs",
+    baseline_path: str | Path | None = None,
+    sim2real: bool = False,
+    sarif: bool = False,
+    emit_dossier: bool = True,
+    signing_key: str | None = None,
+    max_iqm_drop_ratio: float = 0.05,
 ) -> tuple[bool, dict[str, Any]]:
-    """Run Stage 1 Preflight+Probes -> Training/External Eval -> Stage 3 Audit -> Stage 4 Gate."""
+    """Run Stage 1 Preflight+Probes -> Training/External Eval -> Stage 3 Audit -> Stage 4 Gate + Dossier."""
     iface = _load_interface_from_path(interface_path)
     pf = preflight_env(iface.env_or_factory, heuristic_fn=iface.heuristic_fn)
     out_root = Path(out_dir).resolve()
@@ -68,6 +83,10 @@ def verify_interface_gate(
             json.dumps(verdict, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        if sarif:
+            export_drl_sarif(verdict, out_root / "drl_audit.sarif.json")
+        if emit_dossier:
+            build_drl_dossier(out_root, verdict=verdict, signing_key=signing_key)
         return False, verdict
 
     algo_configs: dict[str, Any] = {}
@@ -109,10 +128,23 @@ def verify_interface_gate(
         for s in report.algo_summaries
         if s.audit is not None and not s.audit.passed
     }
+
+    sim2real_dict: dict[str, Any] | None = None
+    if sim2real and ext_map is not None and "external_policy" in ext_map:
+        from wannado.drl.audit.external_adapter import wrap_external_policy
+
+        wrapped = wrap_external_policy(ext_map["external_policy"], iface.env_or_factory)
+        s2r_rep = evaluate_sim2real_envelope(iface.env_or_factory, wrapped, num_episodes=max(3, min(8, int(eval_episodes))))
+        sim2real_dict = s2r_rep.to_dict()
+        if not s2r_rep.passed:
+            failed_algos.setdefault("external_policy", []).extend(s2r_rep.red_flags)
+
     passed = len(report.algo_summaries) > 0 and len(failed_algos) == 0
+    stage_failed: str | None = None if passed else "stage3_rigor_audit"
+
     verdict = {
         "passed": passed,
-        "stage_failed": None if passed else "stage3_rigor_audit",
+        "stage_failed": stage_failed,
         "preflight_ok": True,
         "failed_algos": failed_algos,
         "algorithms": {
@@ -125,11 +157,36 @@ def verify_interface_gate(
         },
         "pairwise_improvement": report.pairwise_improvement_probabilities(),
         "saved_files": {k: str(v) for k, v in saved_files.items()},
+        **({"sim2real": sim2real_dict} if sim2real_dict is not None else {}),
     }
+
+    baseline_cmp: dict[str, Any] | None = None
+    if baseline_path is not None:
+        base_verdict = json.loads(Path(baseline_path).read_text(encoding="utf-8"))
+        baseline_cmp = compare_drl_verdicts(verdict, base_verdict, max_iqm_drop_ratio=max_iqm_drop_ratio)
+        verdict["baseline_comparison"] = baseline_cmp
+        if baseline_cmp["regression_detected"]:
+            passed = False
+            verdict["passed"] = False
+            if verdict["stage_failed"] is None:
+                verdict["stage_failed"] = "baseline_regression_gate"
+
     (out_root / "verification_verdict.json").write_text(
         json.dumps(verdict, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    if sarif:
+        sarif_path = export_drl_sarif(verdict, out_root / "drl_audit.sarif.json")
+        verdict["sarif_path"] = str(sarif_path)
+    if emit_dossier:
+        _, dossier_path = build_drl_dossier(
+            out_root,
+            verdict=verdict,
+            sim2real_report=sim2real_dict,
+            baseline_comparison=baseline_cmp,
+            signing_key=signing_key,
+        )
+        verdict["dossier_path"] = str(dossier_path)
     return passed, verdict
 
 
@@ -246,7 +303,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--timesteps", type=int, default=None)
     p_ver.add_argument("--eval-episodes", type=int, default=10)
     p_ver.add_argument("--out", default="./drl_lab/outputs", dest="out_dir")
+    p_ver.add_argument("--baseline", default=None, dest="baseline_path", help="Previous verification_verdict.json for PR regression gating.")
+    p_ver.add_argument("--sim2real", action="store_true", help="Run Sim-to-Real robustness envelope on external policy.")
+    p_ver.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 audit report (drl_audit.sarif.json).")
+    p_ver.add_argument("--no-dossier", action="store_true", help="Skip generating signed drl_conformity_dossier.json.")
+    p_ver.add_argument("--signing-key", default=None, help="Optional HMAC-SHA256 signing key for drl_conformity_dossier.json.")
     p_ver.add_argument("--json", action="store_true", dest="as_json")
+
+    # 13. export (fused TorchScript / ONNX deployment)
+    p_exp = sub.add_parser("export", help="Export a saved PolicyBundle fused with obs_rms + bounds/masks to TorchScript/ONNX.")
+    p_exp.add_argument("--policy", required=True, help="Path to saved PolicyBundle (.pt/.pth).")
+    p_exp.add_argument("--out", default="./drl_lab/deploy", dest="out_dir")
+    p_exp.add_argument("--formats", nargs="+", default=["torchscript", "onnx"])
+    p_exp.add_argument("--include-action-mask", action="store_true")
+    p_exp.add_argument("--strict-onnx", action="store_true")
+    p_exp.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -418,6 +489,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             timesteps=args.timesteps,
             eval_episodes=args.eval_episodes,
             out_dir=args.out_dir,
+            baseline_path=args.baseline_path,
+            sim2real=args.sim2real,
+            sarif=args.sarif,
+            emit_dossier=not args.no_dossier,
+            signing_key=args.signing_key,
         )
         if args.as_json:
             print(json.dumps(verdict, indent=2, ensure_ascii=False))
@@ -436,6 +512,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"{st.get('iqm_ci_high', st['iqm']):.2f}], audit_passed={info['audit_passed']}, flags={info['red_flags']}"
                 )
         return 0 if passed else 1
+
+    if args.command == "export":
+        rep = export_policy_deployment(
+            args.policy,
+            args.out_dir,
+            formats=args.formats,
+            include_action_mask=args.include_action_mask,
+            strict_onnx=args.strict_onnx,
+        )
+        if args.as_json:
+            print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+        else:
+            print(f"[wannado-drl Export] passed={rep.passed}, formats={rep.formats_exported}, max_abs_diff={rep.max_abs_diff}, p50={rep.latency_p50_us}us -> {args.out_dir}")
+        return 0 if rep.passed else 1
 
     if args.command == "init-agent":
         written = install_agent_kit(project_dir=args.project_dir, ide=args.ide)

@@ -361,7 +361,8 @@ class _SignInnovationLeakEnv(gym.Env):
 
 class TestAuditFixesV111(unittest.TestCase):
     def test_version_111(self) -> None:
-        self.assertEqual(__version__, "1.1.1")
+        parts = tuple(int(p) for p in __version__.split(".")[:3])
+        self.assertGreaterEqual(parts, (1, 1, 1))
 
     def test_cql_iql_c51_provenance_and_continuous_cql_is(self) -> None:
         rng = np.random.default_rng(7)

@@ -2,6 +2,26 @@
 
 All notable changes to `wannado-drl` will be documented in this file.
 
+## [1.2.0] - 2026-11-26
+
+### Added
+- **Production CausalLM / LoRA Sequence Policy Adapter & Real Multi-Turn ARPO (`core/seq_lm.py`, `core/networks.py`, `algos/llm_and_discovered/{grpo,dapo,gspo,arpo}`)**:
+  - Added zero-dependency `CausalLMPolicyAdapter` (supporting HF CausalLM signatures, padding masks, and KV-cache generation), `LoRALinear` / `inject_lora_adapters` with zero-copy `disable_adapter()` reference KL evaluation (`build_ref_logprob_fn`), `AutoregressiveSeqPolicy(num_layers=..., pad_token_id=...)`, and `SequencePolicyBundle`.
+  - Upgraded `train_arpo` for multi-turn tool execution via `tool_trigger_token_id` / `tool_step_fn` that injects tool observation tokens directly into context and applies explicit `action_loss_mask` zeroing so policy gradients and KL never optimize over environment-injected tool tokens.
+- **Deployment-Time Hard Safety Shields & Sim-to-Real Robustness Suite (`safety/shield.py`, `safety/sim2real.py`)**:
+  - Added `RuntimeSafetyShield` wrapping arbitrary discrete/continuous policies (SB3, `PolicyBundle`, `nn.Module`, callables) with `LinearConstraintSpec` Dykstra box/polytope projection, slew-rate bounds (`max_action_delta`), PyTorch autograd `CostCriticSafetyFilter`, discrete-time `CBFActionFilter`, discrete `safe_action_mask_fn`, fallback policies, and step telemetry.
+  - Added `Sim2RealWrapper` and `evaluate_sim2real_envelope()` stressing policies across observation/action latency, sensor noise/packet dropout, actuator gain drift, deadzones, and slew limits.
+- **Batched HCOPE Off-Policy Evaluation, OOD Support Audit & `.npz`/D4RL/Minari Interop (`core/offline_risk.py`, `core/wrappers.py`, `audit/rigor_auditor.py`)**:
+  - Added batched `PolicyBundle.predict_batch()`, `fit_behavior_propensity()`, Doubly Robust `evaluate_offline_wdr()` with bootstrap 95% CIs & `lcb_95` HCOPE bounds, `score_policy_ood()`, and Stage 3 auditor flags (`offline_ood_action_extrapolation`, `offline_ope_below_behavior_floor`).
+  - Added pickle-free `OfflineTransitionDataset.save()` / `.load()` (`.npz` with `allow_pickle=False`), `OfflineTransitionDataset.from_d4rl()`, and `OfflineTransitionDataset.from_minari()`.
+- **Full-Modality Semantic Causality Probes & First-Class MARL (`audit/probes.py`, `audit/preflight.py`, `algos/multi_agent/*`, `core/checkpoint.py`)**:
+  - Extended `probe_transition_batch()` / `run_mdp_probes()` with semantic `Dict`/spatial feature-key attribution (`leaked_features`), monotonic Spearman rank lookahead checks, `run_marl_probes()`, and `run_sequence_probes()`.
+  - Enabled per-agent `action_masks` extraction in `MultiAgentEnvAdapter` and Bellman/policy masking across `mappo`, `qmix`, and `vdn`; added `MAPPOConfig(share_parameters=False, normalize_value=True)` (PopArt/ValueNorm) and `MARLPolicyBundle` serialization across all 4 MARL trainers.
+- **Safe `weights_only=True` Bundles, Fused TorchScript/ONNX Export & Signed Conformity Dossiers (`core/checkpoint.py`, `deploy/exporter.py`, `reporter/dossier.py`, `cli.py`)**:
+  - Hardened `load_policy()` to use `weights_only=True` first across `PolicyBundle`, `MARLPolicyBundle`, and `SequencePolicyBundle`.
+  - Added `export_policy_deployment()` (`wannado-drl export`) fusing `obs_rms` + backbone + action bounds/masks into standalone TorchScript/ONNX graphs with numerical parity and p50/p95/p99 latency checks.
+  - Added `build_drl_dossier()`, `verify_drl_dossier_integrity()` (SHA-256 + HMAC-SHA256), `export_drl_sarif()`, and `compare_drl_verdicts()` wired into `wannado-drl verify --baseline --sim2real --sarif --signing-key`.
+
 ## [1.1.1] - 2026-11-19
 
 ### Fixed

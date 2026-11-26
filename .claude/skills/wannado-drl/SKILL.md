@@ -34,8 +34,9 @@ This skill turns any AI coding assistant into a disciplined DRL engineer backed 
 
 ## 3. Production Engine & External Policy Interop
 - **VectorEnv & Multimodal Encoders**: Pass `num_envs=4..8` (`vec_mode="sync"` or `"async"`) and callable env factories. `extractor_type="auto"` automatically builds MLP / `NatureCNNExtractor` / `ImpalaResNetExtractor` / `SetAttentionExtractor` / `DictCombinedExtractor` with native `uint8` frame buffers and frozen `DictRunningMeanStd` on eval.
-- **Checkpoints & Resume**: Enable `checkpoint_dir`, `eval_freq`, `checkpoint_freq`, `save_replay_buffer=True`, `resume_from=...`, and portable `load_policy(path)`.
-- **Audit Your Own SB3 / PyTorch / Heuristic Models**: Use `audit_external_policy()` or `evaluate_drl_suite(..., external_policies={"sb3_ppo": sb3_model, ...})` (or CLI `wannado-drl verify --policy model.zip`) to detect unfrozen SB3 `VecNormalize(training=True)`, action saturation collapse, or baseline failures directly alongside `wannado-drl` baselines.
+- **Checkpoints, Safe Serialization & TorchScript/ONNX Export**: Enable `checkpoint_dir`, `eval_freq`, `checkpoint_freq`, `save_replay_buffer=True`, `resume_from=...`, `weights_only=True`-safe `load_policy(path)`, and `wannado-drl export --policy best_model.pt --out ./drl_lab/deploy` (`export_policy_deployment`) to fuse `obs_rms` + bounds/masks with numerical parity checks.
+- **Deployment Safety Shields, Sim-to-Real & HCOPE Offline**: Guard deployed/SB3 policies with `RuntimeSafetyShield` (`LinearConstraintSpec`, `CostCriticSafetyFilter`, `CBFActionFilter`), stress-test delays/noise via `evaluate_sim2real_envelope()`, load/save pickle-free offline datasets (`OfflineTransitionDataset.save`/`.load`/`.from_d4rl`/`.from_minari`), and run Doubly Robust `evaluate_offline_wdr()` + OOD support audits.
+- **Audit Your Own SB3 / PyTorch / Heuristic Models**: Use `audit_external_policy()` or `evaluate_drl_suite(..., external_policies={"sb3_ppo": sb3_model, ...})` (or CLI `wannado-drl verify --policy model.zip --sim2real --sarif --baseline prev_verdict.json`) to detect unfrozen SB3 `VecNormalize(training=True)`, action saturation collapse, Sim-to-Real degradation, PR regressions, and emit HMAC-signed `drl_conformity_dossier.json`.
 
 ---
 

@@ -21,7 +21,6 @@ Original single-file modular implementation for wannado-drl.
 
 from __future__ import annotations
 
-import copy
 import time
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -31,6 +30,7 @@ import torch
 from torch.distributions import Categorical
 
 from wannado.drl.core.networks import AutoregressiveSeqPolicy
+from wannado.drl.core.seq_lm import SequencePolicyBundle, build_ref_logprob_fn, wrap_sequence_policy
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
 from wannado.drl.core.utils import eval_mode, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import SequenceTaskEnv
@@ -107,70 +107,161 @@ class ARPOConfig:
 
 
 def _rollout_with_entropy(
-    model: AutoregressiveSeqPolicy,
+    model: Any,
     prompts_t: torch.Tensor,
     max_new_tokens: int,
     temperature: float,
     tool_step_fn: Any = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Generate tokens while tracking step-level policy entropies and optional tool rewards."""
+    *,
+    tool_trigger_token_id: int | None = None,
+    max_tool_calls: int = 2,
+    eos_token_id: int | None = None,
+    pad_token_id: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[int | None]]:
+    """Multi-turn rollout capturing injected tool observations with explicit ``action_loss_mask`` masking."""
+    batch_sz = int(prompts_t.shape[0])
     cur = prompts_t
-    toks, lps, ents = [], [], []
-    tool_rewards = torch.zeros(prompts_t.shape[0], device=prompts_t.device, dtype=torch.float32)
+    toks: list[torch.Tensor] = []
+    lps: list[torch.Tensor] = []
+    ents: list[torch.Tensor] = []
+    action_masks: list[torch.Tensor] = []
+    tool_rewards = torch.zeros(batch_sz, device=prompts_t.device, dtype=torch.float32)
+
+    obs_queues: list[list[int]] = [[] for _ in range(batch_sz)]
+    tool_calls_used = [0 for _ in range(batch_sz)]
+    branch_steps: list[int | None] = [None for _ in range(batch_sz)]
+    finished = torch.zeros(batch_sz, device=prompts_t.device, dtype=torch.bool)
+    fill_id = int(pad_token_id) if pad_token_id is not None else (int(eos_token_id) if eos_token_id is not None else 0)
 
     with torch.no_grad():
         for t in range(max_new_tokens):
-            logits = model.forward_logits(cur)[:, -1, :] / max(temperature, 1e-4)
+            logits = model.forward_logits(cur)[:, -1, :] / max(float(temperature), 1e-4)
             dist = Categorical(logits=logits)
-            tok = dist.sample()
-            toks.append(tok.unsqueeze(1))
-            lps.append(dist.log_prob(tok).unsqueeze(1))
-            ents.append(dist.entropy().unsqueeze(1))
-            cur = torch.cat([cur, tok.unsqueeze(1)], dim=1)
+            sampled_tok = dist.sample()
+            sampled_lp = dist.log_prob(sampled_tok)
+            step_ent = dist.entropy()
 
-            if tool_step_fn is not None and t == max_new_tokens // 2 - 1:
-                for b in range(prompts_t.shape[0]):
-                    _, step_r = tool_step_fn(prompts_t[b].cpu().numpy(), cur[b, prompts_t.shape[1] :].cpu().tolist())
+            step_tok = sampled_tok.clone()
+            step_lp = sampled_lp.clone()
+            step_mask = (~finished).to(torch.float32)
+
+            for b in range(batch_sz):
+                if bool(finished[b].item()):
+                    step_tok[b] = fill_id
+                    step_lp[b] = 0.0
+                    step_mask[b] = 0.0
+                    continue
+                if obs_queues[b]:
+                    # Tool observation token injected into context -> zero out policy gradient loss mask!
+                    step_tok[b] = int(obs_queues[b].pop(0))
+                    step_lp[b] = 0.0
+                    step_mask[b] = 0.0
+                    if not obs_queues[b] and t + 1 < max_new_tokens:
+                        branch_steps[b] = t + 1
+
+            toks.append(step_tok.unsqueeze(1))
+            lps.append(step_lp.unsqueeze(1))
+            ents.append(step_ent.unsqueeze(1))
+            action_masks.append(step_mask.unsqueeze(1))
+            cur = torch.cat([cur, step_tok.unsqueeze(1)], dim=1)
+
+            if eos_token_id is not None:
+                # Only agent-emitted tokens trigger EOS termination
+                finished = finished | ((step_tok == int(eos_token_id)) & (step_mask > 0.5))
+
+            if tool_step_fn is not None and t < max_new_tokens - 1:
+                for b in range(batch_sz):
+                    if bool(finished[b].item()) or obs_queues[b] or step_mask[b].item() < 0.5:
+                        continue
+                    if tool_calls_used[b] >= max(1, int(max_tool_calls)):
+                        continue
+                    should_trigger = (
+                        int(step_tok[b].item()) == int(tool_trigger_token_id)
+                        if tool_trigger_token_id is not None
+                        else (t == max_new_tokens // 2 - 1)
+                    )
+                    if not should_trigger:
+                        continue
+                    obs_toks, step_r = tool_step_fn(
+                        prompts_t[b].cpu().numpy(),
+                        cur[b, prompts_t.shape[1] :].cpu().tolist(),
+                    )
+                    tool_calls_used[b] += 1
                     tool_rewards[b] += float(step_r)
+                    rem_slots = max_new_tokens - 1 - t
+                    if obs_toks and rem_slots > 0:
+                        obs_queues[b].extend(int(x) for x in list(obs_toks)[:rem_slots])
+                    elif branch_steps[b] is None:
+                        branch_steps[b] = t + 1
 
-    return torch.cat(toks, dim=1), torch.cat(lps, dim=1), torch.cat(ents, dim=1), tool_rewards
+    return (
+        torch.cat(toks, dim=1),
+        torch.cat(lps, dim=1),
+        torch.cat(ents, dim=1),
+        torch.cat(action_masks, dim=1),
+        tool_rewards,
+        branch_steps,
+    )
 
 
 def train_arpo(
     task: SequenceTaskEnv,
     config: ARPOConfig | None = None,
     *,
-    policy: AutoregressiveSeqPolicy | None = None,
+    policy: Any | None = None,
+    ref_policy: Any | None = None,
 ) -> TrainResult:
-    """Train ARPO with entropy-based adaptive step branching and advantage attribution."""
+    """Train ARPO with real multi-turn tool observation injection, loss masking & entropy-based branching."""
     cfg = config or ARPOConfig()
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
 
     max_seq_len = max(128, int(task.prompt_len) + int(task.max_response_len) + 8)
-    model = policy if policy is not None else AutoregressiveSeqPolicy(
-        task.vocab_size, embed_dim=cfg.embed_dim, hidden_dim=cfg.hidden_dim, max_seq_len=max_seq_len
-    ).to(dev)
-    ref_model = copy.deepcopy(model).to(dev)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    raw_model = (
+        policy
+        if policy is not None
+        else AutoregressiveSeqPolicy(
+            task.vocab_size,
+            embed_dim=cfg.embed_dim,
+            hidden_dim=cfg.hidden_dim,
+            max_seq_len=max_seq_len,
+            pad_token_id=task.pad_token_id,
+        )
+    )
+    model = wrap_sequence_policy(raw_model, pad_token_id=task.pad_token_id, eos_token_id=task.eos_token_id).to(dev)
+    wrapped_ref = (
+        wrap_sequence_policy(ref_policy, pad_token_id=task.pad_token_id, eos_token_id=task.eos_token_id).to(dev)
+        if ref_policy is not None
+        else None
+    )
+    ref_logprob_fn = build_ref_logprob_fn(model, wrapped_ref)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam(trainable_params or model.parameters(), lr=cfg.lr)
     t0 = time.perf_counter()
     learning_curve: list[dict[str, float]] = []
     ent_hist: list[float] = []
     branch_counts = 0
     total_rollouts = 0
+    masked_tool_tokens_total = 0
 
     for step in range(1, cfg.total_updates + 1):
         prompts_np = task.sample_prompts(cfg.prompts_per_batch, rng)
         prompts_rep = np.repeat(prompts_np, cfg.group_size, axis=0)
         prompts_t = torch.as_tensor(prompts_rep, device=dev, dtype=torch.long)
 
-        resp_t, old_lps, step_ents, tool_rews = _rollout_with_entropy(
-            model, prompts_t, task.max_response_len, cfg.temperature, tool_step_fn=task.tool_step_fn
+        resp_t, old_lps, step_ents, act_loss_mask, tool_rews, branch_steps = _rollout_with_entropy(
+            model,
+            prompts_t,
+            task.max_response_len,
+            cfg.temperature,
+            tool_step_fn=task.tool_step_fn,
+            tool_trigger_token_id=task.tool_trigger_token_id,
+            max_tool_calls=task.max_tool_calls,
+            eos_token_id=task.eos_token_id,
+            pad_token_id=task.pad_token_id,
         )
+        masked_tool_tokens_total += int((act_loss_mask < 0.5).sum().item())
         resp_np = resp_t.cpu().numpy()
         total_rollouts += int(resp_np.shape[0])
 
@@ -182,21 +273,38 @@ def train_arpo(
         global_adv = (rews_grp - rews_grp.mean(axis=1, keepdims=True)) / (rews_grp.std(axis=1, keepdims=True) + 1e-6)
         token_adv = np.repeat(global_adv.reshape(-1, 1), task.max_response_len, axis=1)
 
-        # [AI-Prompt Hook]: Entropy-based adaptive local branching at uncertain mid-trajectory/tool steps.
-        extra_prompts, extra_resps, extra_old_lps, extra_advs = [], [], [], []
-        split_t = max(1, task.max_response_len // 2)
+        # [AI-Prompt Hook]: Entropy-based adaptive local branching at post-tool / uncertain mid-trajectory steps.
+        extra_prompts: list[torch.Tensor] = []
+        extra_resps: list[torch.Tensor] = []
+        extra_old_lps: list[torch.Tensor] = []
+        extra_act_masks: list[torch.Tensor] = []
+        extra_advs: list[np.ndarray] = []
+        default_split = max(1, task.max_response_len // 2)
         if task.max_response_len >= 2:
             for p_idx in range(cfg.prompts_per_batch):
                 base_i = p_idx * cfg.group_size
+                b_step = branch_steps[base_i]
+                split_t = int(b_step) if (b_step is not None and 1 <= b_step < task.max_response_len) else default_split
                 h_init = float(step_ents[base_i, 0].item())
                 h_mid = float(step_ents[base_i, split_t].item())
                 if h_mid >= cfg.entropy_branch_ratio * max(h_init, 1e-4):
                     prefix_t = torch.cat([prompts_t[base_i : base_i + 1], resp_t[base_i : base_i + 1, :split_t]], dim=1)
                     b_prefix = prefix_t.repeat(cfg.branch_width, 1)
                     rem_len = task.max_response_len - split_t
-                    b_tail, b_tail_lp, _, _ = _rollout_with_entropy(model, b_prefix, rem_len, cfg.temperature)
+                    b_tail, b_tail_lp, _, b_tail_mask, _, _ = _rollout_with_entropy(
+                        model,
+                        b_prefix,
+                        rem_len,
+                        cfg.temperature,
+                        eos_token_id=task.eos_token_id,
+                        pad_token_id=task.pad_token_id,
+                    )
                     branch_resps = torch.cat([resp_t[base_i : base_i + 1, :split_t].repeat(cfg.branch_width, 1), b_tail], dim=1)
                     branch_old_lp = torch.cat([old_lps[base_i : base_i + 1, :split_t].repeat(cfg.branch_width, 1), b_tail_lp], dim=1)
+                    branch_mask = torch.cat(
+                        [act_loss_mask[base_i : base_i + 1, :split_t].repeat(cfg.branch_width, 1), b_tail_mask],
+                        dim=1,
+                    )
 
                     b_rews = np.array(
                         [task.score_sequence(prompts_np[p_idx], branch_resps[k].cpu().numpy())[0] for k in range(cfg.branch_width)],
@@ -210,6 +318,7 @@ def train_arpo(
                     extra_prompts.append(prompts_t[base_i : base_i + 1].repeat(cfg.branch_width, 1))
                     extra_resps.append(branch_resps)
                     extra_old_lps.append(branch_old_lp)
+                    extra_act_masks.append(branch_mask)
                     extra_advs.append(adv_mat)
                     branch_counts += 1
                     total_rollouts += cfg.branch_width
@@ -217,17 +326,19 @@ def train_arpo(
         all_prompts = torch.cat([prompts_t, *extra_prompts], dim=0) if extra_prompts else prompts_t
         all_resps = torch.cat([resp_t, *extra_resps], dim=0) if extra_resps else resp_t
         all_old_lps = torch.cat([old_lps, *extra_old_lps], dim=0) if extra_old_lps else old_lps
+        all_act_masks = torch.cat([act_loss_mask, *extra_act_masks], dim=0) if extra_act_masks else act_loss_mask
         all_adv = torch.as_tensor(
             np.concatenate([token_adv, *extra_advs], axis=0) if extra_advs else token_adv,
             device=dev,
             dtype=torch.float32,
         )
 
-        valid_mask = AutoregressiveSeqPolicy.eos_valid_mask(all_resps, task.eos_token_id)
+        # Exclude post-EOS padding AND injected tool observation tokens from policy gradient loss & KL
+        valid_mask = AutoregressiveSeqPolicy.eos_valid_mask(all_resps, task.eos_token_id) * all_act_masks
         mask_denom = valid_mask.sum().clamp(min=1.0)
 
         with torch.no_grad():
-            ref_lps, _ = ref_model.sequence_logprobs_and_entropy(all_prompts, all_resps, temperature=cfg.temperature)
+            ref_lps, _ = ref_logprob_fn(all_prompts, all_resps, cfg.temperature)
 
         for _ in range(cfg.update_epochs):
             new_lps, entropy = model.sequence_logprobs_and_entropy(all_prompts, all_resps, temperature=cfg.temperature)
@@ -239,7 +350,7 @@ def train_arpo(
 
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_params or list(model.parameters()), 1.0)
             optimizer.step()
             ent_hist.append(float(((entropy * valid_mask).sum() / mask_denom).item()))
 
@@ -249,10 +360,40 @@ def train_arpo(
     def generate_fn(prompts_in: np.ndarray) -> np.ndarray:
         p_t = torch.as_tensor(prompts_in, device=dev, dtype=torch.long)
         with eval_mode(model), torch.no_grad():
-            resp, _ = model.generate(p_t, task.max_response_len, deterministic=True)
+            resp, _, _, _, _, _ = _rollout_with_entropy(
+                model,
+                p_t,
+                task.max_response_len,
+                max(cfg.temperature, 1e-4),
+                tool_step_fn=task.tool_step_fn,
+                tool_trigger_token_id=task.tool_trigger_token_id,
+                max_tool_calls=task.max_tool_calls,
+                eos_token_id=task.eos_token_id,
+                pad_token_id=task.pad_token_id,
+            ) if task.tool_step_fn is not None else (*model.generate(p_t, task.max_response_len, deterministic=True), None, None, None, None)
         return resp.cpu().numpy()
 
     eval_stats = evaluate_sequence_task(task, generate_fn, num_prompts=cfg.eval_prompts, seed=cfg.seed + 10_000)
+    cfg_dict = asdict(cfg)
+    seq_bundle = (
+        SequencePolicyBundle(
+            algo_id=META.id,
+            model=model,
+            vocab_size=task.vocab_size,
+            prompt_len=task.prompt_len,
+            max_response_len=task.max_response_len,
+            eos_token_id=task.eos_token_id,
+            pad_token_id=task.pad_token_id,
+            embed_dim=model.embed_dim,
+            hidden_dim=model.hidden_dim,
+            max_seq_len=model.max_seq_len,
+            num_layers=model.num_layers,
+            config=cfg_dict,
+            device=dev,
+        )
+        if isinstance(model, AutoregressiveSeqPolicy)
+        else None
+    )
 
     return TrainResult(
         algo_id=META.id,
@@ -261,12 +402,14 @@ def train_arpo(
         elapsed_seconds=time.perf_counter() - t0,
         policy_fn=generate_fn,
         model=model,
-        config=asdict(cfg),
+        config=cfg_dict,
         learning_curve=learning_curve,
         train_diagnostics={
             "mean_entropy": float(np.mean(ent_hist)) if ent_hist else 0.0,
             "final_entropy": float(ent_hist[-1]) if ent_hist else 0.0,
             "adaptive_branches_triggered": branch_counts,
+            "masked_tool_obs_tokens": masked_tool_tokens_total,
         },
         eval_stats=eval_stats,
+        policy_bundle=seq_bundle,
     )

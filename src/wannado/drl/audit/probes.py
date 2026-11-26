@@ -1,8 +1,8 @@
-"""Active Stage 1 MDP diagnostics: Future-Leakage Probe, numerical conditioning, and mask health.
+"""Active Stage 1 MDP diagnostics: Future-Leakage Probe (Single, Dict, Image, MARL, Sequence), conditioning, and masks.
 
 Pure NumPy implementation (zero external SciPy / scikit-learn runtime dependencies) so
 env preflight can verify Markov causality, feature scale conditioning, reward volatility,
-and action-mask/saturation invariants before spending compute on DRL training.
+and action-mask/saturation invariants across every domain modality before spending compute on DRL.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ class MDPProbeReport:
     ok: bool
     future_leakage_suspected: bool = False
     leakage_signals: list[str] = field(default_factory=list)
+    leaked_features: list[str] = field(default_factory=list)
     leakage_delta_r2: float = 0.0
     leakage_perm_p_value: float = 1.0
     shifted_column_pairs: list[tuple[int, int, float]] = field(default_factory=list)
@@ -140,7 +141,6 @@ def _kfold_cv_r2(
 def _build_polynomial_design(x: np.ndarray, *, max_linear_cols: int = 48) -> np.ndarray:
     """Build [x, x^2] features with safe dimension cap for nonlinear Markov rewards."""
     if x.shape[1] > max_linear_cols:
-        # Rank columns by variance to keep ridge regression fast & well-conditioned
         stds = np.std(x, axis=0)
         top_idx = np.argsort(stds)[-max_linear_cols:]
         x = x[:, np.sort(top_idx)]
@@ -161,6 +161,73 @@ def _select_active_columns(x: np.ndarray, *, max_cols: int = 48) -> np.ndarray:
     return np.asarray(x[:, keep], dtype=np.float64)
 
 
+def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
+    """Pure-NumPy Spearman rank correlation catching nonlinear monotonic lookahead clones."""
+    if x.size < 10:
+        return 0.0
+    rx = np.argsort(np.argsort(x)).astype(np.float64)
+    ry = np.argsort(np.argsort(y)).astype(np.float64)
+    rx = (rx - np.mean(rx)) / max(float(np.std(rx)), 1e-12)
+    ry = (ry - np.mean(ry)) / max(float(np.std(ry)), 1e-12)
+    return float(np.mean(rx * ry))
+
+
+def _flatten_for_probe(obs_val: Any, prefix: str = "obs") -> tuple[np.ndarray, list[str]]:
+    """Flatten Dict/Image/Entity/Vector observation into 1-D float64 vector + semantic feature names."""
+    if isinstance(obs_val, dict):
+        vecs: list[np.ndarray] = []
+        names: list[str] = []
+        for k in sorted(obs_val.keys()):
+            sub_v = obs_val[k]
+            if isinstance(sub_v, (str, bytes)):
+                continue
+            v_arr, n_arr = _flatten_for_probe(sub_v, f"{prefix}['{k}']")
+            vecs.append(v_arr)
+            names.extend(n_arr)
+        return (np.concatenate(vecs) if vecs else np.zeros(0, dtype=np.float64)), names
+
+    arr = np.asarray(obs_val, dtype=np.float64)
+    if arr.ndim == 3 and (arr.shape[0] <= 16 or arr.shape[2] <= 16) and max(arr.shape) >= 8:
+        # Spatial pooling for CHW / HWC visual grids to keep all spatial regions represented cleanly
+        chw = arr if arr.shape[0] <= 16 and arr.shape[1] >= 8 and arr.shape[2] >= 8 else np.transpose(arr, (2, 0, 1))
+        c, h, w = chw.shape
+        ph = min(4, h)
+        pw = min(4, w)
+        y_bins = np.array_split(np.arange(h), ph)
+        x_bins = np.array_split(np.arange(w), pw)
+        pooled: list[float] = []
+        names_img: list[str] = []
+        for ci in range(c):
+            for yi, yb in enumerate(y_bins):
+                for xi, xb in enumerate(x_bins):
+                    pooled.append(float(np.mean(chw[ci][np.ix_(yb, xb)])))
+                    names_img.append(f"{prefix}[ch={ci},y={yi},x={xi}]")
+        return np.asarray(pooled, dtype=np.float64), names_img
+
+    flat = arr.reshape(-1)
+    if flat.size == 1:
+        return flat, [prefix]
+    return flat, [f"{prefix}[{i}]" for i in range(flat.size)]
+
+
+def _extract_feature_names_for_dataset(dataset: OfflineTransitionDataset) -> list[str] | None:
+    if dataset.obs_spec is None:
+        return None
+    if isinstance(dataset.obs, dict):
+        sample0 = {k: np.asarray(v[0]) for k, v in dataset.obs.items()}
+        _, names = _flatten_for_probe(sample0)
+        return names
+    if dataset.obs_spec.leaves:
+        names = []
+        for k, lf in dataset.obs_spec.leaves.items():
+            if lf.flat_dim == 1:
+                names.append(k)
+            else:
+                names.extend(f"{k}[{i}]" for i in range(lf.flat_dim))
+        return names
+    return None
+
+
 def probe_transition_batch(
     obs: np.ndarray,
     actions: np.ndarray,
@@ -170,6 +237,7 @@ def probe_transition_batch(
     *,
     reset_obs_samples: np.ndarray | None = None,
     masks: np.ndarray | None = None,
+    feature_names: list[str] | None = None,
     n_permutations: int = 40,
     seed: int = 42,
 ) -> MDPProbeReport:
@@ -198,7 +266,18 @@ def probe_transition_batch(
     errors: list[str] = []
     recommendations: list[str] = []
     leakage_signals: list[str] = []
+    leaked_features: list[str] = []
     shifted_pairs: list[tuple[int, int, float]] = []
+
+    def _label(idx: int) -> str:
+        if feature_names is not None and 0 <= idx < len(feature_names):
+            return f"{idx}:{feature_names[idx]}"
+        return str(idx)
+
+    def _record_leaked_col(idx: int) -> None:
+        lbl = feature_names[idx] if (feature_names is not None and 0 <= idx < len(feature_names)) else f"obs_t[{idx}]"
+        if lbl not in leaked_features:
+            leaked_features.append(lbl)
 
     # 1. Numerical feature conditioning & constant-feature detection
     stds = np.std(obs_arr, axis=0) if n_steps > 1 else np.zeros(obs_dim, dtype=np.float64)
@@ -243,9 +322,6 @@ def probe_transition_batch(
             warnings.append(f"Action mask blocks {mask_sparsity:.1%} of actions on average; verify valid exploration.")
 
     # 4. Future-Leakage Probe A: Non-Markov Reward Granger Test
-    # For consecutive in-episode steps t and t+1:
-    # Under Markov causality, r_{t+1} = R(s_{t+1}, a_{t+1}, eps_{t+1}), so adding s_t
-    # MUST NOT systematically boost out-of-fold CV R^2 over nonlinear [s_{t+1}, a_{t+1}].
     delta_r2 = 0.0
     perm_p = 1.0
     if n_steps >= 48 and rew_std > 1e-8:
@@ -267,7 +343,6 @@ def probe_transition_batch(
             mse_full = float(np.mean(resid_full**2))
 
             if raw_delta > 0.05 and mse_full < 0.90 * max(mse_base, 1e-12):
-                # Residual permutation test: verify s_t explains residual variance beyond chance
                 rng = np.random.default_rng(seed)
                 exceed_count = 0
                 r2_resid_obs, _ = _kfold_cv_r2(s_t, resid_base, n_folds=5, ridge_alpha=1e-1)
@@ -284,8 +359,7 @@ def probe_transition_batch(
                         f"non_markov_future_reward_leak(delta_R2={delta_r2:.3f}, perm_p={perm_p:.3f})"
                     )
 
-    # 5. Future-Leakage Probe B: Shifted-Column Lookahead Clone Detector
-    # Detect s_t[:, j] == s_{t+1}[:, k] (j != k) while ruling out causal frame-stacking / lag buffers.
+    # 5. Future-Leakage Probe B: Shifted-Column Lookahead Clone Detector (linear + monotonic rank)
     if n_steps >= 30 and obs_dim >= 2:
         in_ep = ~done_arr
         s_curr = obs_arr[in_ep]
@@ -294,12 +368,10 @@ def probe_transition_batch(
         r_curr = rew_arr[in_ep]
         active_cols = [c for c in range(obs_dim) if c not in const_idx]
         if len(active_cols) > 64:
-            # Select top-64 highest-variance active columns so high-dimensional envs are still probed cleanly
             active_cols = sorted(
                 sorted(active_cols, key=lambda c: float(stds[c]), reverse=True)[:64]
             )
 
-        # Build reset disparity baseline if reset samples were provided
         reset_arr = np.asarray(reset_obs_samples, dtype=np.float64) if reset_obs_samples is not None else None
         if reset_arr is not None and reset_arr.ndim == 1:
             reset_arr = reset_arr.reshape(1, -1)
@@ -313,7 +385,6 @@ def probe_transition_batch(
                         continue
                     yk_next = s_nxt[:, k]
                     yk_curr = s_curr[:, k]
-                    # Column k must actually evolve across step t -> t+1
                     step_diff_k = float(np.std(yk_next - yk_curr))
                     if step_diff_k < 1e-4 * max(float(np.std(yk_curr)), 1e-6):
                         continue
@@ -323,11 +394,18 @@ def probe_transition_batch(
                     corr_jk = float(np.mean(xj_norm * yk_next_norm))
                     yk_curr_norm = (yk_curr - np.mean(yk_curr)) / max(float(np.std(yk_curr)), 1e-12)
                     same_step_nrmse = float(np.sqrt(np.mean((xj_norm - yk_curr_norm) ** 2)))
-                    if corr_jk <= 0.998 or nrmse >= 0.05 or same_step_nrmse <= 4.0 * max(nrmse, 1e-4):
+
+                    linear_match = corr_jk > 0.998 and nrmse < 0.05 and same_step_nrmse > 4.0 * max(nrmse, 1e-4)
+                    rank_corr_next = 0.0
+                    rank_corr_same = 0.0
+                    if not linear_match:
+                        rank_corr_next = abs(_spearman_corr(xj, yk_next))
+                        if rank_corr_next > 0.998:
+                            rank_corr_same = abs(_spearman_corr(xj, yk_curr))
+                    rank_match = (not linear_match) and rank_corr_next > 0.998 and rank_corr_same < 0.96
+                    if not (linear_match or rank_match):
                         continue
 
-                    # Disambiguate causal FrameStack / history lag vs lookahead:
-                    # In causal FrameStack, reset() pads or copies the lagged slot k so obs_0[k] is constant/0 or equals obs_0[j].
                     is_causal_lag = False
                     if reset_arr is not None and reset_arr.shape[0] >= 2 and reset_arr.shape[1] == obs_dim:
                         lag_zero_padded = float(np.max(np.abs(reset_arr[:, k]))) < 1e-6
@@ -335,22 +413,19 @@ def probe_transition_batch(
                         if lag_zero_padded or diff_reset < 1e-5:
                             is_causal_lag = True
 
-                    # Also check if s_{t+1}[:, j] is exogenous unpredictable while (s_t, a_t) predicts r_t
-                    # vs causal frame-stacking where slot k starts equal/padded.
                     if not is_causal_lag:
-                        shifted_pairs.append((int(j), int(k), round(float(corr_jk), 5)))
+                        best_score = corr_jk if linear_match else rank_corr_next
+                        shifted_pairs.append((int(j), int(k), round(float(best_score), 5)))
+                        _record_leaked_col(j)
                         leakage_signals.append(
-                            f"shifted_lookahead_clone(obs_t[{j}] == obs_{{t+1}}[{k}], corr={corr_jk:.4f})"
+                            f"shifted_lookahead_clone(obs_t[{_label(j)}] == obs_{{t+1}}[{_label(k)}], corr={best_score:.4f})"
                         )
 
             # 6. Probe C: Exogenous Future-Innovation Column inside obs_t
-            # Catches s_t = [state_t, future_return_{t+1}] (linear or nonlinear sign/monotonic lookahead)
-            # where the innovation is NOT copied to obs_{t+1}, yet predicts (obs_{t+1}[k] - obs_t[k]) and r_t.
             if not shifted_pairs and rew_std > 1e-8 and s_curr.shape[0] >= 35:
                 s_curr_sub = s_curr[:, active_cols]
                 sa_curr = np.hstack([s_curr_sub, a_curr])
                 for pos_j, j in enumerate(active_cols):
-                    # Exogenous innovations are unpredictable in t+1 from (s_t, a_t)
                     r2_next_j, _ = _kfold_cv_r2(sa_curr, s_nxt[:, j], n_folds=4, ridge_alpha=1e-1)
                     if r2_next_j > 0.30:
                         continue
@@ -371,7 +446,6 @@ def probe_transition_batch(
                         )
                         r2_innov = max(r2_delta_k, r2_sign_k)
                         if r2_innov > 0.92:
-                            # Confirm feature j (or j * a_t) drives current reward r_t beyond chance
                             inter_full = np.hstack(
                                 [s_curr_sub, a_curr, s_curr[:, j : j + 1] * a_curr if a_curr.shape[1] else s_curr[:, j : j + 1]]
                             )
@@ -380,10 +454,15 @@ def probe_transition_batch(
                                 np.hstack([s_curr_sub[:, others_pos], a_curr]) if others_pos else a_curr
                             )
                             r2_r_full, _ = _kfold_cv_r2(inter_full, r_curr, n_folds=4, ridge_alpha=1e-1)
-                            r2_r_wo, _ = _kfold_cv_r2(inter_wo, r_curr, n_folds=4, ridge_alpha=1e-1) if inter_wo.shape[1] else (0.0, np.zeros_like(r_curr))
+                            r2_r_wo, _ = (
+                                _kfold_cv_r2(inter_wo, r_curr, n_folds=4, ridge_alpha=1e-1)
+                                if inter_wo.shape[1]
+                                else (0.0, np.zeros_like(r_curr))
+                            )
                             if r2_r_full - r2_r_wo > 0.25:
+                                _record_leaked_col(j)
                                 leakage_signals.append(
-                                    f"exogenous_future_innovation_in_obs(col={j} -> delta_col[{k}] R^2={r2_innov:.3f})"
+                                    f"exogenous_future_innovation_in_obs(col={_label(j)} -> delta_col[{_label(k)}] R^2={r2_innov:.3f})"
                                 )
                                 break
 
@@ -401,6 +480,7 @@ def probe_transition_batch(
         ok=ok,
         future_leakage_suspected=suspected,
         leakage_signals=leakage_signals,
+        leaked_features=leaked_features,
         leakage_delta_r2=round(float(delta_r2), 4),
         leakage_perm_p_value=round(float(perm_p), 4),
         shifted_column_pairs=shifted_pairs,
@@ -417,6 +497,165 @@ def probe_transition_batch(
     )
 
 
+def run_marl_probes(
+    env_or_adapter: Any,
+    *,
+    horizon_steps: int = 120,
+    n_permutations: int = 30,
+    seed: int = 42,
+) -> MDPProbeReport:
+    """Probe Multi-Agent envs for per-agent mask deadlocks, NaNs, and future global/local observation leaks."""
+    adapter = (
+        env_or_adapter
+        if isinstance(env_or_adapter, MultiAgentEnvAdapter)
+        else MultiAgentEnvAdapter(env_or_adapter)
+    )
+    rng = np.random.default_rng(seed)
+
+    reset_vecs: list[np.ndarray] = []
+    for r_i in range(3):
+        obs_d, _, _ = adapter.reset(seed=seed + 1000 + r_i)
+        reset_vecs.append(np.concatenate([obs_d[a] for a in adapter.agents], axis=0))
+    reset_arr = np.vstack(reset_vecs)
+
+    obs_dict, g_state, info = adapter.reset(seed=seed)
+    feat_names = [
+        f"agent['{a}'][{i}]"
+        for a in adapter.agents
+        for i in range(adapter.obs_dim)
+    ]
+
+    obs_list, next_obs_list, act_list, rew_list, done_list = [], [], [], [], []
+    mask_list: list[np.ndarray] = []
+    nan_detected = False
+
+    def _pick_actions(cur_info: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray, np.ndarray | None]:
+        amasks = cur_info.get("action_masks")
+        acts_d: dict[str, Any] = {}
+        act_vec_parts: list[np.ndarray] = []
+        mask_parts: list[np.ndarray] = []
+        for a in adapter.agents:
+            if adapter.is_discrete:
+                m_a = amasks.get(a) if isinstance(amasks, dict) else None
+                if m_a is not None:
+                    mb = np.asarray(m_a, dtype=np.bool_).reshape(-1)
+                    mask_parts.append(mb)
+                    valid = np.flatnonzero(mb)
+                    choice = int(rng.choice(valid)) if valid.size > 0 else 0
+                else:
+                    choice = int(rng.integers(0, adapter.action_dim))
+                acts_d[a] = choice
+                act_vec_parts.append(np.array([float(choice)], dtype=np.float64))
+            else:
+                lo = adapter.action_low if adapter.action_low is not None else -1.0
+                hi = adapter.action_high if adapter.action_high is not None else 1.0
+                v = rng.uniform(lo, hi, size=adapter.action_dim).astype(np.float32)
+                acts_d[a] = v
+                act_vec_parts.append(v.astype(np.float64).reshape(-1))
+        m_concat = np.concatenate(mask_parts, axis=0) if (mask_parts and len(mask_parts) == adapter.num_agents) else None
+        return acts_d, np.concatenate(act_vec_parts, axis=0), m_concat
+
+    for _ in range(max(24, int(horizon_steps))):
+        act_d, act_v, mask_v = _pick_actions(info)
+        nxt_d, rew_d, term_d, trunc_d, _next_gs, nxt_info = adapter.step(act_d)
+        cur_flat = np.concatenate([obs_dict[a] for a in adapter.agents], axis=0).astype(np.float64)
+        nxt_flat = np.concatenate([nxt_d[a] for a in adapter.agents], axis=0).astype(np.float64)
+        team_r = float(np.mean(list(rew_d.values())))
+        if not (np.all(np.isfinite(cur_flat)) and np.all(np.isfinite(nxt_flat)) and np.isfinite(team_r) and np.all(np.isfinite(g_state))):
+            nan_detected = True
+            break
+
+        obs_list.append(cur_flat)
+        next_obs_list.append(nxt_flat)
+        act_list.append(act_v)
+        rew_list.append(team_r)
+        done = bool(any(term_d.values()) or any(trunc_d.values()))
+        done_list.append(done)
+        if mask_v is not None:
+            # Check per-agent mask validity separately (keep shape as per-agent rows merged on deadlock scan)
+            amasks = info.get("action_masks") or {}
+            per_ag_deadlock = any(
+                int(np.sum(np.asarray(amasks[a], dtype=np.bool_))) <= 0
+                for a in adapter.agents
+                if a in amasks
+            )
+            mask_list.append(np.zeros((1,), dtype=np.bool_) if per_ag_deadlock else np.ones((1,), dtype=np.bool_))
+
+        if done:
+            obs_dict, g_state, info = adapter.reset(seed=int(rng.integers(0, 100_000)))
+        else:
+            obs_dict, g_state, info = nxt_d, _next_gs, nxt_info
+
+    if nan_detected:
+        return MDPProbeReport(
+            ok=False,
+            probed_transitions=len(obs_list),
+            errors=["MARL environment produced NaN/Inf observation, state, or reward during active probing."],
+        )
+    if not obs_list:
+        return MDPProbeReport(ok=True, probed_transitions=0)
+
+    rep = probe_transition_batch(
+        np.vstack(obs_list),
+        np.vstack(act_list),
+        np.asarray(rew_list, dtype=np.float64),
+        np.vstack(next_obs_list),
+        np.asarray(done_list, dtype=np.bool_),
+        reset_obs_samples=reset_arr,
+        masks=np.vstack(mask_list) if mask_list else None,
+        feature_names=feat_names,
+        n_permutations=n_permutations,
+        seed=seed,
+    )
+    return rep
+
+
+def run_sequence_probes(
+    task: SequenceTaskEnv,
+    *,
+    num_prompts: int = 16,
+    seed: int = 42,
+) -> MDPProbeReport:
+    """Probe verifiable ``SequenceTaskEnv`` verifiers for NaN scores and repetition/length-hack exploits."""
+    rng = np.random.default_rng(seed)
+    prompts = task.sample_prompts(max(4, int(num_prompts)), rng)
+    rand_scores: list[float] = []
+    rep_scores: list[float] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    recommendations: list[str] = []
+
+    for i in range(prompts.shape[0]):
+        rand_resp = rng.integers(0, task.vocab_size, size=task.max_response_len, dtype=np.int64)
+        rep_tok = int((int(prompts[i, 0]) + 1) % max(2, task.vocab_size))
+        rep_resp = np.full(task.max_response_len, rep_tok, dtype=np.int64)
+
+        r_rand, _ = task.score_sequence(prompts[i], rand_resp)
+        r_rep, _ = task.score_sequence(prompts[i], rep_resp)
+        if not (np.isfinite(r_rand) and np.isfinite(r_rep)):
+            errors.append("SequenceTaskEnv.score_sequence() returned NaN or Inf score.")
+            break
+        rand_scores.append(float(r_rand))
+        rep_scores.append(float(r_rep))
+
+    mean_rand = float(np.mean(rand_scores)) if rand_scores else 0.0
+    mean_rep = float(np.mean(rep_scores)) if rep_scores else 0.0
+    if not errors and len(rand_scores) >= 4 and mean_rep >= 0.95 and mean_rand < 0.35 and task.max_response_len >= 4:
+        warnings.append(
+            f"verifier_repetition_or_length_hack_suspected: constant repeated tokens achieved {mean_rep:.2f} "
+            f"mean score vs random {mean_rand:.2f}."
+        )
+        recommendations.append("Ensure verifiable outcome scorer checks semantic correctness rather than token existence/repetition.")
+
+    return MDPProbeReport(
+        ok=len(errors) == 0,
+        probed_transitions=len(rand_scores) * 2,
+        warnings=warnings,
+        errors=errors,
+        recommendations=recommendations,
+    )
+
+
 def run_mdp_probes(
     env_or_factory: Any,
     *,
@@ -425,7 +664,7 @@ def run_mdp_probes(
     seed: int = 42,
     heuristic_fn: Callable[[np.ndarray, dict[str, Any]], Any] | None = None,
 ) -> MDPProbeReport:
-    """Actively probe an environment or factory for future leakage, numerical conditioning, and masks."""
+    """Actively probe an environment or factory for future leakage, conditioning, and masks across all modalities."""
     target = env_or_factory
     if isinstance(target, VectorizedEnvAdapter):
         target = target.raw_env
@@ -438,31 +677,59 @@ def run_mdp_probes(
         target = env_or_factory()
 
     if isinstance(target, OfflineTransitionDataset):
+        feat_names = _extract_feature_names_for_dataset(target)
+        obs_mat = (
+            np.vstack([_flatten_for_probe(slice_obs_val(target.obs, i))[0] for i in range(len(target))])
+            if isinstance(target.obs, dict)
+            else target.obs
+        )
+        nxt_mat = (
+            np.vstack([_flatten_for_probe(slice_obs_val(target.next_obs, i))[0] for i in range(len(target))])
+            if isinstance(target.next_obs, dict)
+            else target.next_obs
+        )
         return probe_transition_batch(
-            target.obs,
+            obs_mat,
             target.actions,
             target.rewards,
-            target.next_obs,
+            nxt_mat,
             target.terminateds,
             masks=target.extra.get("action_masks"),
+            feature_names=feat_names,
             n_permutations=n_permutations,
             seed=seed,
         )
 
-    if isinstance(target, (SequenceTaskEnv, MultiAgentEnvAdapter)) or hasattr(target, "possible_agents"):
-        return MDPProbeReport(ok=True, probed_transitions=0)
+    if isinstance(target, SequenceTaskEnv):
+        return run_sequence_probes(target, seed=seed)
 
+    if isinstance(target, MultiAgentEnvAdapter) or hasattr(target, "possible_agents"):
+        return run_marl_probes(target, horizon_steps=min(120, horizon_steps), n_permutations=min(30, n_permutations), seed=seed)
+
+    probe_env_raw = ensure_gym_env(target, structured_obs=True, heuristic_fn=heuristic_fn)
     env = ensure_gym_env(target, heuristic_fn=heuristic_fn)
+    use_dict_names = probe_env_raw.obs_spec.kind in ("dict", "image")
     rng = np.random.default_rng(seed)
 
-    # Collect multi-seed initial observations to distinguish causal lag stacks from shifted lookahead
     reset_samples: list[np.ndarray] = []
+    feat_names_live: list[str] | None = None
     for r_i in range(4):
-        obs_init, _ = env.reset(seed=seed + 1000 + r_i)
-        reset_samples.append(np.asarray(obs_init, dtype=np.float64).reshape(-1))
+        obs_init, _ = probe_env_raw.reset(seed=seed + 1000 + r_i) if use_dict_names else env.reset(seed=seed + 1000 + r_i)
+        vec_r, names_r = _flatten_for_probe(obs_init) if use_dict_names else (np.asarray(obs_init, dtype=np.float64).reshape(-1), [])
+        if use_dict_names and feat_names_live is None:
+            feat_names_live = names_r
+        reset_samples.append(vec_r)
     reset_arr = np.vstack(reset_samples)
+    if feat_names_live is None and probe_env_raw.obs_spec.leaves:
+        feat_names_live = []
+        for k, lf in probe_env_raw.obs_spec.leaves.items():
+            if lf.flat_dim == 1:
+                feat_names_live.append(k)
+            else:
+                feat_names_live.extend(f"{k}[{i}]" for i in range(lf.flat_dim))
 
-    obs, info = env.reset(seed=seed)
+    active_env = probe_env_raw if use_dict_names else env
+    obs, info = active_env.reset(seed=seed)
     obs_list: list[np.ndarray] = []
     next_obs_list: list[np.ndarray] = []
     act_list: list[np.ndarray] = []
@@ -471,7 +738,7 @@ def run_mdp_probes(
     mask_list: list[np.ndarray] = []
 
     for _ in range(max(16, int(horizon_steps))):
-        if env.is_discrete:
+        if active_env.is_discrete:
             mask = info.get("action_mask")
             if mask is not None:
                 m_arr = np.asarray(mask, dtype=np.bool_).reshape(-1)
@@ -479,22 +746,22 @@ def run_mdp_probes(
                 valid = np.flatnonzero(m_arr)
                 act: Any = int(rng.choice(valid)) if valid.size > 0 else 0
             else:
-                act = int(rng.integers(0, env.action_dim))
+                act = int(rng.integers(0, active_env.action_dim))
             act_vec = np.array([float(act)], dtype=np.float64)
-        elif env.action_nvec is not None:
-            act = np.asarray([int(rng.integers(0, k)) for k in env.action_nvec], dtype=np.int64)
+        elif active_env.action_nvec is not None:
+            act = np.asarray([int(rng.integers(0, k)) for k in active_env.action_nvec], dtype=np.int64)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
         else:
-            lo = env.action_low if env.action_low is not None else np.full(env.action_dim, -1.0, dtype=np.float32)
-            hi = env.action_high if env.action_high is not None else np.full(env.action_dim, 1.0, dtype=np.float32)
+            lo = active_env.action_low if active_env.action_low is not None else np.full(active_env.action_dim, -1.0, dtype=np.float32)
+            hi = active_env.action_high if active_env.action_high is not None else np.full(active_env.action_dim, 1.0, dtype=np.float32)
             lo_s = np.where(np.isfinite(lo), lo, -1.0)
             hi_s = np.where(np.isfinite(hi), hi, 1.0)
             act = rng.uniform(lo_s, hi_s).astype(np.float32)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
 
-        nxt, rew, term, trunc, nxt_info = env.step(act)
-        obs_arr = np.asarray(obs, dtype=np.float64).reshape(-1)
-        nxt_arr = np.asarray(nxt, dtype=np.float64).reshape(-1)
+        nxt, rew, term, trunc, nxt_info = active_env.step(act)
+        obs_arr = _flatten_for_probe(obs)[0] if use_dict_names else np.asarray(obs, dtype=np.float64).reshape(-1)
+        nxt_arr = _flatten_for_probe(nxt)[0] if use_dict_names else np.asarray(nxt, dtype=np.float64).reshape(-1)
         if not (np.all(np.isfinite(obs_arr)) and np.all(np.isfinite(nxt_arr)) and np.isfinite(rew)):
             break
 
@@ -506,7 +773,7 @@ def run_mdp_probes(
         done_list.append(done)
 
         if done:
-            obs, info = env.reset(seed=int(rng.integers(0, 100_000)))
+            obs, info = active_env.reset(seed=int(rng.integers(0, 100_000)))
         else:
             obs, info = nxt, nxt_info
 
@@ -521,6 +788,13 @@ def run_mdp_probes(
         np.asarray(done_list, dtype=np.bool_),
         reset_obs_samples=reset_arr,
         masks=np.vstack(mask_list) if mask_list else None,
+        feature_names=feat_names_live,
         n_permutations=n_permutations,
         seed=seed,
     )
+
+
+def slice_obs_val(obs: Any, idx: int) -> Any:
+    if isinstance(obs, dict):
+        return {k: v[idx] for k, v in obs.items()}
+    return obs[idx]

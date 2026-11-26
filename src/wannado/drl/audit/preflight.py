@@ -15,7 +15,13 @@ from typing import Any
 
 import numpy as np
 
-from wannado.drl.audit.probes import MDPProbeReport, probe_transition_batch
+from wannado.drl.audit.probes import (
+    MDPProbeReport,
+    _flatten_for_probe,
+    probe_transition_batch,
+    run_marl_probes,
+    run_sequence_probes,
+)
 from wannado.drl.core.offline_risk import compute_cvar
 from wannado.drl.core.types import EpisodeEvalStats
 from wannado.drl.core.wrappers import (
@@ -265,44 +271,60 @@ def preflight_env(
             std_return=float(np.std(scores)),
             mean_length=float(probe_target.max_response_len),
         )
+        seq_probe = run_sequence_probes(probe_target, seed=seed) if run_probes else None
+        if seq_probe is not None:
+            warnings.extend(seq_probe.warnings)
+            errors.extend(seq_probe.errors)
+            recommendations.extend(seq_probe.recommendations)
         return PreflightReport(
-            ok=True,
+            ok=len(errors) == 0,
             env_library="sequence_task",
             obs_dim=probe_target.prompt_len,
             action_space_kind="autoregressive_sequence",
             action_dim=probe_target.vocab_size,
             ms_per_step=round(dt_ms, 4),
             steps_per_sec=round(1000.0 / max(dt_ms, 1e-4), 1),
+            warnings=warnings,
+            errors=errors,
+            recommendations=recommendations,
             random_baseline=rand_stats,
-            summary={"task_name": probe_target.task_name},
+            summary={
+                "task_name": probe_target.task_name,
+                **({"probes": seq_probe.to_dict()} if seq_probe is not None else {}),
+            },
         )
 
     if isinstance(probe_target, MultiAgentEnvAdapter) or hasattr(probe_target, "possible_agents"):
         adapter = probe_target if isinstance(probe_target, MultiAgentEnvAdapter) else MultiAgentEnvAdapter(probe_target)
         rng = np.random.default_rng(seed)
 
-        def _sample_marl_actions() -> dict[str, Any]:
-            return {
-                a: (
-                    int(rng.integers(0, adapter.action_dim))
-                    if adapter.is_discrete
-                    else rng.uniform(
+        def _sample_marl_actions(cur_info: dict[str, Any] | None = None) -> dict[str, Any]:
+            amasks = (cur_info or {}).get("action_masks")
+            out_a: dict[str, Any] = {}
+            for a in adapter.agents:
+                if adapter.is_discrete:
+                    m_a = amasks.get(a) if isinstance(amasks, dict) else None
+                    if m_a is not None:
+                        valid = np.flatnonzero(np.asarray(m_a, dtype=np.bool_))
+                        out_a[a] = int(rng.choice(valid)) if valid.size > 0 else 0
+                    else:
+                        out_a[a] = int(rng.integers(0, adapter.action_dim))
+                else:
+                    out_a[a] = rng.uniform(
                         adapter.action_low if adapter.action_low is not None else -1.0,
                         adapter.action_high if adapter.action_high is not None else 1.0,
                         size=adapter.action_dim,
                     ).astype(np.float32)
-                )
-                for a in adapter.agents
-            }
+            return out_a
 
         t0 = time.perf_counter()
-        _obs_d, _, _ = adapter.reset(seed=seed)
+        _obs_d, _, marl_info = adapter.reset(seed=seed)
         rew_vals: list[float] = []
         ep_rets: list[float] = []
         ep_lens: list[int] = []
         cur_ret, cur_len = 0.0, 0
         for _ in range(probe_steps):
-            _obs_d, rew_dict, terms, truncs, _, _ = adapter.step(_sample_marl_actions())
+            _obs_d, rew_dict, terms, truncs, _, marl_info = adapter.step(_sample_marl_actions(marl_info))
             step_r = float(np.mean(list(rew_dict.values())))
             rew_vals.append(step_r)
             cur_ret += step_r
@@ -311,15 +333,15 @@ def preflight_env(
                 ep_rets.append(cur_ret)
                 ep_lens.append(cur_len)
                 cur_ret, cur_len = 0.0, 0
-                _obs_d, _, _ = adapter.reset(seed=int(rng.integers(0, 100_000)))
+                _obs_d, _, marl_info = adapter.reset(seed=int(rng.integers(0, 100_000)))
         dt_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, probe_steps)
 
         # Ensure full random baseline episodes across MARL tasks
         for ep_i in range(max(0, baseline_episodes - len(ep_rets))):
-            adapter.reset(seed=seed + 500 + ep_i)
+            _obs_d, _, marl_info = adapter.reset(seed=seed + 500 + ep_i)
             r_sum, l_sum = 0.0, 0
             for _ in range(500):
-                _, rew_dict, terms, truncs, _, _ = adapter.step(_sample_marl_actions())
+                _, rew_dict, terms, truncs, _, marl_info = adapter.step(_sample_marl_actions(marl_info))
                 r_sum += float(np.mean(list(rew_dict.values())))
                 l_sum += 1
                 if any(terms.values()) or any(truncs.values()):
@@ -334,24 +356,36 @@ def preflight_env(
             std_return=float(np.std(ep_rets)) if ep_rets else 0.0,
             mean_length=float(np.mean(ep_lens)) if ep_lens else float(probe_steps),
         )
+        marl_probe = run_marl_probes(adapter, horizon_steps=max(48, probe_steps), seed=seed) if run_probes else None
+        if marl_probe is not None:
+            warnings.extend(marl_probe.warnings)
+            errors.extend(marl_probe.errors)
+            recommendations.extend(marl_probe.recommendations)
         return PreflightReport(
-            ok=True,
+            ok=len(errors) == 0,
             env_library="multi_agent",
             obs_dim=adapter.obs_dim,
             action_space_kind="multi_agent_discrete" if adapter.is_discrete else "multi_agent_continuous",
             action_dim=adapter.action_dim,
             ms_per_step=round(dt_ms, 4),
             steps_per_sec=round(1000.0 / max(dt_ms, 1e-4), 1),
+            warnings=warnings,
+            errors=errors,
+            recommendations=recommendations,
             random_baseline=rand_stats,
             summary={
                 "num_agents": adapter.num_agents,
                 "state_dim": adapter.state_dim,
+                "saw_action_mask": adapter.saw_action_mask,
                 "probe_rew_mean": float(np.mean(rew_vals)) if rew_vals else 0.0,
                 "mean_episode_length": rand_stats.mean_length,
+                **({"probes": marl_probe.to_dict()} if marl_probe is not None else {}),
             },
         )
 
     env = ensure_gym_env(probe_target, heuristic_fn=heuristic_fn)
+    probe_struct_env = ensure_gym_env(env.raw_env, structured_obs=True, heuristic_fn=heuristic_fn)
+    use_dict_names = probe_struct_env.obs_spec.kind in ("dict", "image")
     act_kind = env.raw_action_kind
 
     # 1. Seeded reset reproducibility check
@@ -380,6 +414,51 @@ def preflight_env(
     probe_acts: list[np.ndarray] = []
     probe_dones: list[bool] = []
     probe_masks: list[np.ndarray] = []
+    struct_feat_names: list[str] | None = None
+    if use_dict_names and run_probes:
+        s_reset_list: list[np.ndarray] = []
+        for r_off in (0, 1001, 1002):
+            so_r, _ = probe_struct_env.reset(seed=seed + r_off)
+            s_vec, s_names = _flatten_for_probe(so_r)
+            if struct_feat_names is None:
+                struct_feat_names = s_names
+            s_reset_list.append(s_vec)
+        reset_samples = s_reset_list
+        s_obs_cur, s_info_cur = probe_struct_env.reset(seed=seed)
+        probe_obs_struct: list[np.ndarray] = []
+        probe_next_struct: list[np.ndarray] = []
+        probe_acts_struct: list[np.ndarray] = []
+        probe_dones_struct: list[bool] = []
+        probe_rews_struct: list[float] = []
+        probe_masks_struct: list[np.ndarray] = []
+        for _ in range(probe_steps):
+            if probe_struct_env.is_discrete:
+                sm = s_info_cur.get("action_mask")
+                if sm is not None:
+                    smb = np.asarray(sm, dtype=np.bool_).reshape(-1)
+                    probe_masks_struct.append(smb)
+                    sval = np.flatnonzero(smb)
+                    sa: Any = int(rng.choice(sval)) if sval.size > 0 else 0
+                else:
+                    sa = int(rng.integers(0, probe_struct_env.action_dim))
+                sa_v = np.array([float(sa)], dtype=np.float64)
+            else:
+                sa = probe_struct_env.action_space.sample()
+                sa_v = np.asarray(sa, dtype=np.float64).reshape(-1)
+            snxt, srew, sterm, strunc, snxt_info = probe_struct_env.step(sa)
+            s_cur_f = _flatten_for_probe(s_obs_cur)[0]
+            s_nxt_f = _flatten_for_probe(snxt)[0]
+            if not (np.all(np.isfinite(s_cur_f)) and np.all(np.isfinite(s_nxt_f)) and np.isfinite(srew)):
+                break
+            probe_obs_struct.append(s_cur_f)
+            probe_next_struct.append(s_nxt_f)
+            probe_acts_struct.append(sa_v)
+            probe_rews_struct.append(float(srew))
+            probe_dones_struct.append(bool(sterm or strunc))
+            if sterm or strunc:
+                s_obs_cur, s_info_cur = probe_struct_env.reset(seed=int(rng.integers(0, 100_000)))
+            else:
+                s_obs_cur, s_info_cur = snxt, snxt_info
     obs_abs_max = float(np.max(np.abs(obs))) if obs.size else 0.0
     ep_steps = 0
     ep_lengths: list[int] = []
@@ -470,17 +549,31 @@ def preflight_env(
 
     probe_report_gym: MDPProbeReport | None = None
     if run_probes and probe_obs and not errors:
-        probe_report_gym = probe_transition_batch(
-            np.vstack(probe_obs),
-            np.vstack(probe_acts),
-            np.asarray(rews[: len(probe_obs)], dtype=np.float64),
-            np.vstack(probe_next_obs),
-            np.asarray(probe_dones, dtype=np.bool_),
-            reset_obs_samples=np.vstack(reset_samples) if reset_samples else None,
-            masks=np.vstack(probe_masks) if len(probe_masks) == len(probe_obs) else None,
-            n_permutations=40,
-            seed=seed,
-        )
+        if use_dict_names and probe_obs_struct:
+            probe_report_gym = probe_transition_batch(
+                np.vstack(probe_obs_struct),
+                np.vstack(probe_acts_struct),
+                np.asarray(probe_rews_struct, dtype=np.float64),
+                np.vstack(probe_next_struct),
+                np.asarray(probe_dones_struct, dtype=np.bool_),
+                reset_obs_samples=np.vstack(reset_samples) if reset_samples else None,
+                masks=np.vstack(probe_masks_struct) if len(probe_masks_struct) == len(probe_obs_struct) else None,
+                feature_names=struct_feat_names,
+                n_permutations=40,
+                seed=seed,
+            )
+        else:
+            probe_report_gym = probe_transition_batch(
+                np.vstack(probe_obs),
+                np.vstack(probe_acts),
+                np.asarray(rews[: len(probe_obs)], dtype=np.float64),
+                np.vstack(probe_next_obs),
+                np.asarray(probe_dones, dtype=np.bool_),
+                reset_obs_samples=np.vstack(reset_samples) if reset_samples else None,
+                masks=np.vstack(probe_masks) if len(probe_masks) == len(probe_obs) else None,
+                n_permutations=40,
+                seed=seed,
+            )
         for msg in probe_report_gym.warnings:
             if msg not in warnings:
                 warnings.append(msg)

@@ -278,6 +278,28 @@ def audit_drl_rigor(
                     "Policy exceeded safety constraint cost budget; increase Lagrangian multiplier LR or tighten cost limit."
                 )
 
+        if not has_live_eval and has_ope_eval:
+            ood_z = diag.get("ope_ood_zscore")
+            if ood_z is not None and float(ood_z) > 4.5:
+                policy_health_ok = False
+                if "offline_ood_action_extrapolation" not in red_flags:
+                    red_flags.append("offline_ood_action_extrapolation")
+                    recommendations.append(
+                        f"Offline target policy deviates sharply from logged behavior support (ood_zscore={float(ood_z):.2f} > 4.5); strengthen CQL conservatism or IQL expectile regularization."
+                    )
+            hcope_lcb = diag.get("ope_hcope_lcb_95")
+            beh_ret = diag.get("ope_behavior_return")
+            ope_est = diag.get("ope_wdr_return", diag.get("ope_fqe_value"))
+            if hcope_lcb is not None and beh_ret is not None and ope_est is not None:
+                floor_thresh = float(beh_ret) - 0.5 * max(abs(float(beh_ret)), 1.0)
+                if float(ope_est) < floor_thresh and float(hcope_lcb) < floor_thresh:
+                    policy_health_ok = False
+                    if "offline_ope_below_behavior_floor" not in red_flags:
+                        red_flags.append("offline_ope_below_behavior_floor")
+                        recommendations.append(
+                            f"HCOPE WDR ({float(ope_est):.2f}, LCB95={float(hcope_lcb):.2f}) is materially below behavior policy ({float(beh_ret):.2f}); do not deploy."
+                        )
+
         if r.eval_stats is not None:
             ret_pts = [p["episode_return"] for p in r.learning_curve[-3:] if "episode_return" in p]
             if len(ret_pts) >= 3:

@@ -25,6 +25,7 @@ import torch
 
 from wannado.drl.core.networks import AutoregressiveSeqPolicy
 from wannado.drl.core.provenance import resolve_run_optimizations
+from wannado.drl.core.seq_lm import SequencePolicyBundle, wrap_sequence_policy
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
 from wannado.drl.core.utils import eval_mode, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import SequenceTaskEnv
@@ -112,7 +113,7 @@ def train_dapo(
     task: SequenceTaskEnv,
     config: DAPOConfig | None = None,
     *,
-    policy: AutoregressiveSeqPolicy | None = None,
+    policy: Any | None = None,
 ) -> TrainResult:
     """Train DAPO (Clip-Higher + Dynamic Sampling + Token-Level Loss + Overlong Shaping)."""
     cfg = config or DAPOConfig()
@@ -120,10 +121,20 @@ def train_dapo(
     dev = resolve_device(cfg.device)
 
     max_seq_len = max(128, int(task.prompt_len) + int(task.max_response_len) + 8)
-    model = policy if policy is not None else AutoregressiveSeqPolicy(
-        task.vocab_size, embed_dim=cfg.embed_dim, hidden_dim=cfg.hidden_dim, max_seq_len=max_seq_len
-    ).to(dev)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    raw_model = (
+        policy
+        if policy is not None
+        else AutoregressiveSeqPolicy(
+            task.vocab_size,
+            embed_dim=cfg.embed_dim,
+            hidden_dim=cfg.hidden_dim,
+            max_seq_len=max_seq_len,
+            pad_token_id=task.pad_token_id,
+        )
+    )
+    model = wrap_sequence_policy(raw_model, pad_token_id=task.pad_token_id, eos_token_id=task.eos_token_id).to(dev)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam(trainable_params or model.parameters(), lr=cfg.lr)
 
     t0 = time.perf_counter()
     learning_curve: list[dict[str, float]] = []
@@ -212,6 +223,25 @@ def train_dapo(
     eval_stats = evaluate_sequence_task(task, generate_fn, num_prompts=cfg.eval_prompts, seed=cfg.seed + 10_000)
     cfg_dict = asdict(cfg)
     opts = resolve_run_optimizations(META.id, config=cfg_dict)
+    seq_bundle = (
+        SequencePolicyBundle(
+            algo_id=META.id,
+            model=model,
+            vocab_size=task.vocab_size,
+            prompt_len=task.prompt_len,
+            max_response_len=task.max_response_len,
+            eos_token_id=task.eos_token_id,
+            pad_token_id=task.pad_token_id,
+            embed_dim=model.embed_dim,
+            hidden_dim=model.hidden_dim,
+            max_seq_len=model.max_seq_len,
+            num_layers=model.num_layers,
+            config=cfg_dict,
+            device=dev,
+        )
+        if isinstance(model, AutoregressiveSeqPolicy)
+        else None
+    )
 
     return TrainResult(
         algo_id=META.id,
@@ -229,4 +259,5 @@ def train_dapo(
         },
         eval_stats=eval_stats,
         optimizations_used=[o.id for o in opts],
+        policy_bundle=seq_bundle,
     )

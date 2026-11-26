@@ -377,6 +377,55 @@ OPTIMIZATION_PROVENANCE: dict[str, OptimizationProvenance] = {
             apa="Chow, Y., Ghavamzadeh, M., Janson, L., & Pavone, M. (2018). Risk-constrained reinforcement learning with percentile risk criteria. JMLR, 18(167).",
         ),
     ),
+    "doubly_robust_ope": OptimizationProvenance(
+        id="doubly_robust_ope",
+        name="Weighted Doubly Robust Off-Policy Evaluation (WDR / HCOPE)",
+        role_plain="Combines Fitted Q-Evaluation control variates with self-normalized importance weights and 95% lower confidence bounds.",
+        citation=AlgoCitation(
+            key="jiang2016doubly",
+            title="Doubly Robust Off-policy Value Evaluation for Reinforcement Learning",
+            authors="Nan Jiang and Lihong Li",
+            venue="Proceedings of the 33rd International Conference on Machine Learning (ICML), PMLR Vol. 48",
+            year=2016,
+            url="https://proceedings.mlr.press/v48/jiang16.html",
+            bibtex=(
+                "@inproceedings{jiang2016doubly,\n"
+                "  title={Doubly Robust Off-policy Value Evaluation for Reinforcement Learning},\n"
+                "  author={Jiang, Nan and Li, Lihong},\n"
+                "  booktitle={Proceedings of the International Conference on Machine Learning (ICML)},\n"
+                "  volume={48},\n"
+                "  year={2016},\n"
+                "  url={https://proceedings.mlr.press/v48/jiang16.html}\n"
+                "}"
+            ),
+            ieee='N. Jiang and L. Li, "Doubly robust off-policy value evaluation for reinforcement learning," in Proc. ICML, PMLR 48, 2016.',
+            apa="Jiang, N., & Li, L. (2016). Doubly robust off-policy value evaluation for reinforcement learning. ICML (PMLR 48).",
+        ),
+    ),
+    "value_normalization": OptimizationProvenance(
+        id="value_normalization",
+        name="Running Value Target Normalization (PopArt / ValueNorm)",
+        role_plain="Standardizes multi-agent and centralized critic return targets dynamically to stabilize CTDE value learning.",
+        citation=AlgoCitation(
+            key="yu2022surprising",
+            title="The Surprising Effectiveness of PPO in Cooperative Multi-Agent Games",
+            authors="Chao Yu, Akash Velu, Eugene Vinitsky, Jiaxuan Gao, Yu Wang, Alexandre Bayen, and Yi Wu",
+            venue="Advances in Neural Information Processing Systems (NeurIPS), Datasets and Benchmarks Track",
+            year=2022,
+            url="https://arxiv.org/abs/2103.01955",
+            bibtex=(
+                "@inproceedings{yu2022surprising,\n"
+                "  title={The Surprising Effectiveness of PPO in Cooperative Multi-Agent Games},\n"
+                "  author={Yu, Chao and Velu, Akash and Vinitsky, Eugene and Gao, Jiaxuan and Wang, Yu and Bayen, Alexandre and Wu, Yi},\n"
+                "  booktitle={Advances in Neural Information Processing Systems (NeurIPS)},\n"
+                "  year={2022},\n"
+                "  url={https://arxiv.org/abs/2103.01955}\n"
+                "}"
+            ),
+            ieee='C. Yu et al., "The surprising effectiveness of PPO in cooperative multi-agent games," in Proc. Adv. Neural Inf. Process. Syst. (NeurIPS), 2022.',
+            apa="Yu, C., Velu, A., Vinitsky, E., Gao, J., Wang, Y., Bayen, A., & Wu, Y. (2022). The surprising effectiveness of PPO in cooperative multi-agent games. NeurIPS.",
+        ),
+    ),
 }
 
 # Static mapping from built-in algo_id -> default structural optimizations baked into that implementation
@@ -434,6 +483,8 @@ def resolve_run_optimizations(
         _add(oid)
     if config and config.get("normalize_obs"):
         _add("obs_normalization")
+    if config and config.get("normalize_value"):
+        _add("value_normalization")
     if saw_action_mask:
         _add("action_masking")
 

@@ -1,7 +1,7 @@
 """Core primitives, buffers, networks, checkpointing, and universal environment adapters for wannado.drl."""
 
 from wannado.drl.core.buffers import DualDemoReplayBuffer, ReplayBuffer, RolloutBuffer
-from wannado.drl.core.checkpoint import CheckpointManager, PolicyBundle, load_policy
+from wannado.drl.core.checkpoint import CheckpointManager, MARLPolicyBundle, PolicyBundle, load_policy
 from wannado.drl.core.networks import (
     AutoregressiveSeqPolicy,
     CategoricalQNetwork,
@@ -31,19 +31,31 @@ from wannado.drl.core.networks import (
 )
 from wannado.drl.core.obs_spec import LeafObsSpec, ObsSpec, infer_obs_spec, obs_to_tensor, vector_obs_spec
 from wannado.drl.core.offline_risk import (
+    BehaviorPropensityResult,
     PortfolioSimplexWrapper,
     apply_simplex_projection,
     compute_cvar,
     compute_sharpe_and_drawdown,
     evaluate_offline_fqe,
     evaluate_offline_ope,
+    evaluate_offline_wdr,
     evaluate_offline_wis,
+    fit_behavior_propensity,
 )
 from wannado.drl.core.provenance import (
     ALGO_DEFAULT_OPTIMIZATIONS,
     OPTIMIZATION_PROVENANCE,
     OptimizationProvenance,
     resolve_run_optimizations,
+)
+from wannado.drl.core.seq_lm import (
+    CausalLMPolicyAdapter,
+    LoRALinear,
+    LoRAPolicyWrapper,
+    SequencePolicyBundle,
+    build_ref_logprob_fn,
+    inject_lora_adapters,
+    wrap_sequence_policy,
 )
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, EpisodeEvalStats, TrainResult
 from wannado.drl.core.utils import (
@@ -82,7 +94,9 @@ __all__ = [
     "AlgoCitation",
     "AlgoMeta",
     "AutoregressiveSeqPolicy",
+    "BehaviorPropensityResult",
     "CategoricalQNetwork",
+    "CausalLMPolicyAdapter",
     "CheckpointManager",
     "ContinuousActorCritic",
     "ContinuousGaussianActor",
@@ -97,6 +111,9 @@ __all__ = [
     "IdentityFlattenExtractor",
     "ImpalaResNetExtractor",
     "LeafObsSpec",
+    "LoRALinear",
+    "LoRAPolicyWrapper",
+    "MARLPolicyBundle",
     "MultiAgentEnvAdapter",
     "MultiCategorical",
     "MultiDiscreteActorCritic",
@@ -113,6 +130,7 @@ __all__ = [
     "RewardNormalizer",
     "RolloutBuffer",
     "RunningMeanStd",
+    "SequencePolicyBundle",
     "SequenceTaskEnv",
     "SetAttentionExtractor",
     "SingleQCritic",
@@ -129,6 +147,7 @@ __all__ = [
     "bootstrap_mean_ci",
     "build_feature_extractor",
     "build_mlp",
+    "build_ref_logprob_fn",
     "compute_cvar",
     "compute_gae",
     "compute_iqm",
@@ -139,10 +158,13 @@ __all__ = [
     "eval_mode",
     "evaluate_offline_fqe",
     "evaluate_offline_ope",
+    "evaluate_offline_wdr",
     "evaluate_offline_wis",
     "explained_variance",
+    "fit_behavior_propensity",
     "hard_update",
     "infer_obs_spec",
+    "inject_lora_adapters",
     "layer_init",
     "load_policy",
     "make_vec_env",
@@ -153,4 +175,5 @@ __all__ = [
     "resolve_run_optimizations",
     "set_global_seed",
     "vector_obs_spec",
+    "wrap_sequence_policy",
 ]

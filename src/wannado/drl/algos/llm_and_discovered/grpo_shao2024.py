@@ -17,14 +17,15 @@ Original single-file modular implementation for wannado-drl.
 
 from __future__ import annotations
 
-import copy
 import time
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import numpy as np
 import torch
 
 from wannado.drl.core.networks import AutoregressiveSeqPolicy
+from wannado.drl.core.seq_lm import SequencePolicyBundle, build_ref_logprob_fn, wrap_sequence_policy
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
 from wannado.drl.core.utils import eval_mode, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import SequenceTaskEnv
@@ -101,23 +102,36 @@ def train_grpo(
     task: SequenceTaskEnv,
     config: GRPOConfig | None = None,
     *,
-    policy: AutoregressiveSeqPolicy | None = None,
+    policy: Any | None = None,
+    ref_policy: Any | None = None,
 ) -> TrainResult:
-    """Train Group Relative Policy Optimization (GRPO) on a verifiable SequenceTaskEnv."""
+    """Train Group Relative Policy Optimization (GRPO) on a verifiable SequenceTaskEnv or CausalLM/LoRA model."""
     cfg = config or GRPOConfig()
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
 
     max_seq_len = max(128, int(task.prompt_len) + int(task.max_response_len) + 8)
-    model = policy if policy is not None else AutoregressiveSeqPolicy(
-        task.vocab_size, embed_dim=cfg.embed_dim, hidden_dim=cfg.hidden_dim, max_seq_len=max_seq_len
-    ).to(dev)
-    ref_model = copy.deepcopy(model).to(dev)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    raw_model = (
+        policy
+        if policy is not None
+        else AutoregressiveSeqPolicy(
+            task.vocab_size,
+            embed_dim=cfg.embed_dim,
+            hidden_dim=cfg.hidden_dim,
+            max_seq_len=max_seq_len,
+            pad_token_id=task.pad_token_id,
+        )
+    )
+    model = wrap_sequence_policy(raw_model, pad_token_id=task.pad_token_id, eos_token_id=task.eos_token_id).to(dev)
+    wrapped_ref = (
+        wrap_sequence_policy(ref_policy, pad_token_id=task.pad_token_id, eos_token_id=task.eos_token_id).to(dev)
+        if ref_policy is not None
+        else None
+    )
+    ref_logprob_fn = build_ref_logprob_fn(model, wrapped_ref)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.Adam(trainable_params or model.parameters(), lr=cfg.lr)
     t0 = time.perf_counter()
     learning_curve: list[dict[str, float]] = []
     ent_hist, kl_hist = [], []
@@ -130,7 +144,7 @@ def train_grpo(
 
         with torch.no_grad():
             responses_t, old_lps = model.generate(prompts_t, task.max_response_len, temperature=cfg.temperature)
-            ref_lps, _ = ref_model.sequence_logprobs_and_entropy(prompts_t, responses_t, temperature=cfg.temperature)
+            ref_lps, _ = ref_logprob_fn(prompts_t, responses_t, cfg.temperature)
 
         resp_np = responses_t.cpu().numpy()
         total_rollouts += int(resp_np.shape[0])
@@ -159,7 +173,7 @@ def train_grpo(
 
             optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(trainable_params or list(model.parameters()), 1.0)
             optimizer.step()
 
             ent_hist.append(float(((entropy * valid_mask).sum() / mask_denom).item()))
@@ -175,6 +189,26 @@ def train_grpo(
         return resp.cpu().numpy()
 
     eval_stats = evaluate_sequence_task(task, generate_fn, num_prompts=cfg.eval_prompts, seed=cfg.seed + 10_000)
+    cfg_dict = asdict(cfg)
+    seq_bundle = (
+        SequencePolicyBundle(
+            algo_id=META.id,
+            model=model,
+            vocab_size=task.vocab_size,
+            prompt_len=task.prompt_len,
+            max_response_len=task.max_response_len,
+            eos_token_id=task.eos_token_id,
+            pad_token_id=task.pad_token_id,
+            embed_dim=model.embed_dim,
+            hidden_dim=model.hidden_dim,
+            max_seq_len=model.max_seq_len,
+            num_layers=model.num_layers,
+            config=cfg_dict,
+            device=dev,
+        )
+        if isinstance(model, AutoregressiveSeqPolicy)
+        else None
+    )
 
     return TrainResult(
         algo_id=META.id,
@@ -183,7 +217,7 @@ def train_grpo(
         elapsed_seconds=time.perf_counter() - t0,
         policy_fn=generate_fn,
         model=model,
-        config=asdict(cfg),
+        config=cfg_dict,
         learning_curve=learning_curve,
         train_diagnostics={
             "mean_entropy": float(np.mean(ent_hist)) if ent_hist else 0.0,
@@ -191,4 +225,5 @@ def train_grpo(
             "mean_kl_ref": float(np.mean(kl_hist)) if kl_hist else 0.0,
         },
         eval_stats=eval_stats,
+        policy_bundle=seq_bundle,
     )

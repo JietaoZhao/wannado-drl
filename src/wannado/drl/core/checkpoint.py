@@ -26,8 +26,10 @@ from wannado.drl.core.networks import (
     QNetwork,
     RecurrentActorCriticGRU,
     SquashedGaussianActor,
+    build_mlp,
 )
 from wannado.drl.core.obs_spec import ObsSpec, format_obs_single, obs_to_tensor
+from wannado.drl.core.seq_lm import SequencePolicyBundle, _sanitize_for_weights_only
 from wannado.drl.core.utils import eval_mode, resolve_device
 from wannado.drl.core.wrappers import DictRunningMeanStd, RewardNormalizer
 
@@ -167,6 +169,65 @@ class PolicyBundle:
     def __call__(self, obs_in: Any, info_in: dict[str, Any] | None = None) -> Any:
         return self.predict(obs_in, info_in=info_in, deterministic=True)
 
+    def predict_batch(
+        self,
+        obs_batch: Any,
+        action_masks: np.ndarray | None = None,
+        *,
+        deterministic: bool = True,
+    ) -> np.ndarray:
+        """Vectorized batched inference for HCOPE / FQE / offline dataset evaluation."""
+        obs_proc = self.obs_rms.normalize(obs_batch) if self.obs_rms is not None else obs_batch
+        obs_t = obs_to_tensor(obs_proc, self.obs_spec, self.device, add_batch_dim=False)
+        is_discrete = bool(self.action_meta.get("is_discrete", False))
+        is_multi = self.action_meta.get("action_nvec") is not None
+
+        with eval_mode(self.model), torch.no_grad():
+            if self.policy_kind == "actor_critic":
+                if is_discrete or is_multi:
+                    m_t = torch.as_tensor(action_masks, device=self.device, dtype=torch.bool) if action_masks is not None else None
+                    act_t, _, _, _ = self.model.get_action_and_value(obs_t, action_mask=m_t, deterministic=deterministic)  # type: ignore[operator]
+                    return act_t.cpu().numpy()
+                act_t, _, _, _ = self.model.get_action_and_value(obs_t, deterministic=deterministic)  # type: ignore[operator]
+                return act_t.cpu().numpy()
+
+            if self.policy_kind in ("q_network", "c51_q", "discrete_policy"):
+                q_vals = (
+                    self.model.get_q_values(obs_t)  # type: ignore[operator]
+                    if self.policy_kind == "c51_q"
+                    else self.model(obs_t)
+                )
+                if action_masks is not None:
+                    m = torch.as_tensor(action_masks, device=self.device, dtype=torch.bool).view_as(q_vals)
+                    has_v = m.any(dim=1, keepdim=True)
+                    safe_m = torch.where(has_v, m, torch.ones_like(m))
+                    q_vals = q_vals.masked_fill(~safe_m, -1e9)
+                if not deterministic:
+                    return torch.distributions.Categorical(logits=q_vals).sample().cpu().numpy()
+                return torch.argmax(q_vals, dim=-1).cpu().numpy()
+
+            if self.policy_kind == "squashed_actor":
+                act_t, _ = self.model.get_action(obs_t, deterministic=deterministic)  # type: ignore[operator]
+                return act_t.cpu().numpy()
+
+            if self.policy_kind == "deterministic_actor":
+                return self.model(obs_t).cpu().numpy()
+
+            if self.policy_kind == "gaussian_actor":
+                if not deterministic and hasattr(self.model, "get_dist"):
+                    return self.model.get_dist(obs_t).sample().cpu().numpy()  # type: ignore[operator]
+                return self.model(obs_t).cpu().numpy()
+
+            # Recurrent GRU fallback per sample with stateless fresh step
+            n_items = len(obs_t[next(iter(obs_t))]) if isinstance(obs_t, dict) else int(obs_t.shape[0])
+            outs = []
+            for i in range(n_items):
+                self.reset()
+                single_o = {k: v[i] for k, v in obs_batch.items()} if isinstance(obs_batch, dict) else obs_batch[i]
+                single_i = {"action_mask": action_masks[i]} if action_masks is not None else {}
+                outs.append(self.predict(single_o, single_i, deterministic=deterministic))
+            return np.asarray(outs)
+
     def predict(
         self,
         obs_in: Any,
@@ -248,17 +309,19 @@ class PolicyBundle:
         raise ValueError(f"discrete_logits() is only supported for discrete policies, got policy_kind={self.policy_kind!r}")
 
     def state_payload(self) -> dict[str, Any]:
-        return {
-            "format": "wannado_drl_policy_bundle_v1",
-            "algo_id": self.algo_id,
-            "policy_kind": self.policy_kind,
-            "obs_spec": self.obs_spec.to_dict(),
-            "action_meta": dict(self.action_meta),
-            "obs_rms_state": self.obs_rms.state_dict() if self.obs_rms is not None else None,
-            "policy_spec": dict(self.policy_spec),
-            "policy_state_dict": self.model.state_dict(),
-            "config": dict(self.config),
-        }
+        return _sanitize_for_weights_only(
+            {
+                "format": "wannado_drl_policy_bundle_v1",
+                "algo_id": self.algo_id,
+                "policy_kind": self.policy_kind,
+                "obs_spec": self.obs_spec.to_dict(),
+                "action_meta": dict(self.action_meta),
+                "obs_rms_state": self.obs_rms.state_dict() if self.obs_rms is not None else None,
+                "policy_spec": dict(self.policy_spec),
+                "policy_state_dict": self.model.state_dict(),
+                "config": dict(self.config),
+            }
+        )
 
     def save(self, path: str | Path) -> Path:
         return _atomic_torch_save(self.state_payload(), Path(path))
@@ -294,10 +357,218 @@ class PolicyBundle:
         )
 
 
-def load_policy(path: str | Path, *, device: str | torch.device = "auto") -> PolicyBundle:
-    """Load any saved ``best_model.pt``, ``last_checkpoint.pt``, or exported ``PolicyBundle`` for inference."""
+class MARLPolicyBundle:
+    """Self-contained ``weights_only=True`` safe bundle for MARL policies (MAPPO, QMIX, VDN, MADDPG)."""
+
+    def __init__(
+        self,
+        *,
+        algo_id: str,
+        agents: list[str],
+        obs_dim: int,
+        action_dim: int,
+        is_discrete: bool,
+        hidden_dims: tuple[int, ...],
+        share_parameters: bool = True,
+        models: dict[str, nn.Module] | nn.Module,
+        action_low: np.ndarray | None = None,
+        action_high: np.ndarray | None = None,
+        config: dict[str, Any] | None = None,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.algo_id = str(algo_id)
+        self.agents = list(agents)
+        self.obs_dim = int(obs_dim)
+        self.action_dim = int(action_dim)
+        self.is_discrete = bool(is_discrete)
+        self.hidden_dims = tuple(int(h) for h in hidden_dims)
+        self.share_parameters = bool(share_parameters)
+        self.device = torch.device(device)
+        if isinstance(models, nn.Module):
+            self.models = {"primary": models.to(self.device)}
+        else:
+            self.models = {k: m.to(self.device) for k, m in models.items()}
+        self.action_low = np.asarray(action_low, dtype=np.float32).reshape(-1) if action_low is not None else None
+        self.action_high = np.asarray(action_high, dtype=np.float32).reshape(-1) if action_high is not None else None
+        self.config = dict(config or {})
+
+    def _pad_and_stack(self, obs_dict: dict[str, np.ndarray], *, with_agent_id: bool) -> np.ndarray:
+        n = len(self.agents)
+        eye = np.eye(n, dtype=np.float32) if with_agent_id else None
+        rows: list[np.ndarray] = []
+        for i, a in enumerate(self.agents):
+            v = np.asarray(obs_dict.get(a, np.zeros(self.obs_dim, dtype=np.float32)), dtype=np.float32).reshape(-1)
+            if v.shape[0] < self.obs_dim:
+                v = np.pad(v, (0, self.obs_dim - v.shape[0]), mode="constant")
+            elif v.shape[0] > self.obs_dim:
+                v = v[: self.obs_dim]
+            if eye is not None:
+                v = np.concatenate([v, eye[i]])
+            rows.append(v)
+        return np.stack(rows, axis=0)
+
+    def predict(
+        self,
+        obs_dict: dict[str, np.ndarray],
+        info_dict: dict[str, Any] | None = None,
+        *,
+        deterministic: bool = True,
+    ) -> dict[str, Any]:
+        amasks = (info_dict or {}).get("action_masks")
+        if self.algo_id == "mappo":
+            if self.share_parameters:
+                actor = self.models["actor"]
+                loc = self._pad_and_stack(obs_dict, with_agent_id=True)
+                with eval_mode(actor), torch.no_grad():
+                    out = actor(torch.as_tensor(loc, device=self.device, dtype=torch.float32))
+            else:
+                actors = self.models["actors"]
+                loc = self._pad_and_stack(obs_dict, with_agent_id=False)
+                with eval_mode(actors), torch.no_grad():
+                    loc_t = torch.as_tensor(loc, device=self.device, dtype=torch.float32)
+                    out = torch.stack([actors[i](loc_t[i : i + 1]).squeeze(0) for i in range(len(self.agents))], dim=0)  # type: ignore[index]
+            if self.is_discrete:
+                if isinstance(amasks, dict):
+                    m_np = np.stack([np.asarray(amasks.get(a, np.ones(self.action_dim, dtype=np.bool_)), dtype=np.bool_) for a in self.agents], axis=0)
+                    out = out.masked_fill(~torch.as_tensor(m_np, device=self.device, dtype=torch.bool), -1e9)
+                acts = out.argmax(dim=-1) if deterministic else torch.distributions.Categorical(logits=out).sample()
+                acts_np = acts.cpu().numpy()
+                return {a: int(acts_np[i]) for i, a in enumerate(self.agents)}
+            if self.action_low is not None and self.action_high is not None:
+                scale = 0.5 * (self.action_high - self.action_low)
+                bias = 0.5 * (self.action_high + self.action_low)
+                cont = np.clip(bias + scale * out.cpu().numpy(), self.action_low, self.action_high)
+            else:
+                cont = out.cpu().numpy()
+            return {a: cont[i].astype(np.float32) for i, a in enumerate(self.agents)}
+
+        if self.algo_id in ("qmix", "vdn"):
+            q_net = self.models["q_net"]
+            arr = self._pad_and_stack(obs_dict, with_agent_id=True)
+            with eval_mode(q_net), torch.no_grad():
+                q_vals = q_net(torch.as_tensor(arr, device=self.device, dtype=torch.float32))
+                if isinstance(amasks, dict):
+                    m_np = np.stack([np.asarray(amasks.get(a, np.ones(self.action_dim, dtype=np.bool_)), dtype=np.bool_) for a in self.agents], axis=0)
+                    q_vals = q_vals.masked_fill(~torch.as_tensor(m_np, device=self.device, dtype=torch.bool), -1e9)
+                acts_np = q_vals.argmax(dim=1).cpu().numpy()
+            return {a: int(acts_np[i]) for i, a in enumerate(self.agents)}
+
+        if self.algo_id == "maddpg":
+            actors = self.models["actors"]
+            arr = self._pad_and_stack(obs_dict, with_agent_id=False)
+            with eval_mode(actors), torch.no_grad():
+                o_t = torch.as_tensor(arr, device=self.device, dtype=torch.float32)
+                acts_np = torch.stack([actors[i](o_t[i : i + 1]).squeeze(0) for i in range(len(self.agents))], dim=0).cpu().numpy()  # type: ignore[index]
+            return {a: acts_np[i].astype(np.float32) for i, a in enumerate(self.agents)}
+
+        raise ValueError(f"Unsupported MARLPolicyBundle algo_id={self.algo_id!r}")
+
+    def __call__(self, obs_dict: dict[str, np.ndarray], info_dict: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.predict(obs_dict, info_dict=info_dict, deterministic=True)
+
+    def state_payload(self) -> dict[str, Any]:
+        return _sanitize_for_weights_only(
+            {
+                "format": "wannado_drl_marl_bundle_v1",
+                "algo_id": self.algo_id,
+                "agents": self.agents,
+                "obs_dim": self.obs_dim,
+                "action_dim": self.action_dim,
+                "is_discrete": self.is_discrete,
+                "hidden_dims": list(self.hidden_dims),
+                "share_parameters": self.share_parameters,
+                "action_low": self.action_low.tolist() if self.action_low is not None else None,
+                "action_high": self.action_high.tolist() if self.action_high is not None else None,
+                "models_state_dict": {k: m.state_dict() for k, m in self.models.items()},
+                "config": dict(self.config),
+            }
+        )
+
+    def save(self, path: str | Path) -> Path:
+        return _atomic_torch_save(self.state_payload(), Path(path))
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any], device: str | torch.device = "auto") -> MARLPolicyBundle:
+        dev = resolve_device(device)
+        algo_id = str(payload["algo_id"])
+        agents = list(payload["agents"])
+        n_ag = len(agents)
+        obs_dim = int(payload["obs_dim"])
+        action_dim = int(payload["action_dim"])
+        is_discrete = bool(payload["is_discrete"])
+        hidden_dims = tuple(int(h) for h in payload["hidden_dims"])
+        share = bool(payload.get("share_parameters", True))
+        a_low = np.asarray(payload["action_low"], dtype=np.float32) if payload.get("action_low") is not None else None
+        a_high = np.asarray(payload["action_high"], dtype=np.float32) if payload.get("action_high") is not None else None
+        sd_map = payload["models_state_dict"]
+        models: dict[str, nn.Module] = {}
+
+        if algo_id == "mappo":
+            if share:
+                actor = build_mlp(obs_dim + n_ag, hidden_dims, action_dim, activation=nn.Tanh, orthogonal_init=True, last_std=0.01).to(dev)
+                actor.load_state_dict(sd_map["actor"])
+                actor.eval()
+                models["actor"] = actor
+            else:
+                actors = nn.ModuleList(
+                    [build_mlp(obs_dim, hidden_dims, action_dim, activation=nn.Tanh, orthogonal_init=True, last_std=0.01).to(dev) for _ in range(n_ag)]
+                )
+                actors.load_state_dict(sd_map["actors"])
+                actors.eval()
+                models["actors"] = actors
+        elif algo_id in ("qmix", "vdn"):
+            q_net = QNetwork(obs_dim + n_ag, action_dim, hidden_dims).to(dev)
+            q_net.load_state_dict(sd_map["q_net"])
+            q_net.eval()
+            models["q_net"] = q_net
+        elif algo_id == "maddpg":
+            assert a_low is not None and a_high is not None
+            actors = nn.ModuleList(
+                [DeterministicActor(obs_dim, action_dim, a_low, a_high, hidden_dims).to(dev) for _ in range(n_ag)]
+            )
+            actors.load_state_dict(sd_map["actors"])
+            actors.eval()
+            models["actors"] = actors
+        else:
+            raise ValueError(f"Unknown algo_id={algo_id!r} in MARLPolicyBundle.")
+
+        return cls(
+            algo_id=algo_id,
+            agents=agents,
+            obs_dim=obs_dim,
+            action_dim=action_dim,
+            is_discrete=is_discrete,
+            hidden_dims=hidden_dims,
+            share_parameters=share,
+            models=models,
+            action_low=a_low,
+            action_high=a_high,
+            config=payload.get("config"),
+            device=dev,
+        )
+
+
+def load_policy(
+    path: str | Path,
+    *,
+    device: str | torch.device = "auto",
+    allow_legacy_pickle: bool = True,
+) -> PolicyBundle | MARLPolicyBundle | SequencePolicyBundle:
+    """Load any saved bundle/checkpoint with ``weights_only=True`` first, dispatching by format."""
     dev = resolve_device(device)
-    payload = torch.load(Path(path), map_location=dev, weights_only=False)
+    in_path = Path(path)
+    try:
+        payload = torch.load(in_path, map_location=dev, weights_only=True)
+    except Exception:
+        if not allow_legacy_pickle:
+            raise
+        payload = torch.load(in_path, map_location=dev, weights_only=False)
+
+    fmt = str(payload.get("format", ""))
+    if fmt == "wannado_drl_marl_bundle_v1":
+        return MARLPolicyBundle.from_payload(payload, device=dev)
+    if fmt == "wannado_drl_seq_bundle_v1":
+        return SequencePolicyBundle.from_payload(payload, device=dev)
     return PolicyBundle.from_payload(payload, device=dev)
 
 
