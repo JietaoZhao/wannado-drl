@@ -35,7 +35,7 @@ from wannado.drl.core.networks import ContinuousActorCritic
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
 from wannado.drl.core.offline_risk import compute_cvar
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import explained_variance, resolve_device, set_global_seed
+from wannado.drl.core.utils import explained_variance, normalize_advantages, resolve_device, set_global_seed
 
 META = AlgoMeta(
     id="cvar_ppo",
@@ -131,10 +131,17 @@ def train_cvar_ppo(
     *,
     eval_env_or_factory: Any | None = None,
 ) -> TrainResult:
-    """Train CVaR-PPO optimizing lower-alpha tail return utility via Rockafellar-Uryasev shortfall shaping."""
+    """Shape completed episodes with the lower-tail Rockafellar-Uryasev utility.
+
+    The undiscounted sum of shaped rewards equals the blended episodic utility
+    before optional reward normalization. With gamma < 1 PPO discounts those
+    shaped rewards, including the correction at the last step.
+    """
     cfg = config or CVaRPPOConfig()
     if not (0.0 < cfg.cvar_alpha <= 1.0):
         raise ValueError(f"cvar_alpha must be in (0, 1], got {cfg.cvar_alpha}.")
+    if not (0.0 <= cfg.mean_mix <= 1.0 and 0.0 <= cfg.nu_ema <= 1.0):
+        raise ValueError("mean_mix and nu_ema must both be in [0, 1].")
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
     ctx = setup_online_run(
@@ -195,11 +202,9 @@ def train_cvar_ppo(
             optimizer.param_groups[0]["lr"] = max(1e-6, cfg.lr * frac)
 
         buffer.reset()
-        ep_step_traces: list[list[int]] = [[] for _ in range(env.num_envs)]
-        finished_episodes_in_rollout: list[tuple[int, list[int], float]] = []
         last_dones = np.zeros((env.num_envs,), dtype=np.bool_)
 
-        for t in range(cfg.n_steps):
+        for _ in range(cfg.n_steps):
             if steps >= cfg.total_timesteps:
                 break
             if obs_rms is not None:
@@ -222,7 +227,22 @@ def train_cvar_ppo(
 
             sb = env.step_batch(act_env)
             valid_count = int(np.sum(sb.valid_transition))
-            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards.copy()
+            raw_rewards = sb.rewards.copy()
+            running_ep_ret += np.where(sb.valid_transition, sb.rewards, 0.0)
+            finished = sb.dones & sb.valid_transition
+            if finished.any():
+                returns = running_ep_ret[finished]
+                recent_ep_returns.extend(returns.tolist())
+                recent_ep_returns = recent_ep_returns[-64:]
+                if len(recent_ep_returns) >= 3:
+                    quantile = float(np.quantile(recent_ep_returns, cfg.cvar_alpha, method="inverted_cdf"))
+                    cvar_nu = quantile if cvar_nu is None else (1.0 - cfg.nu_ema) * cvar_nu + cfg.nu_ema * quantile
+                # [AI-Prompt Hook]: Replace G by the blended Rockafellar-Uryasev utility at episode completion.
+                if cvar_nu is not None and cfg.cvar_alpha < 1.0 and cfg.mean_mix < 1.0:
+                    utility = cvar_nu - np.maximum(cvar_nu - returns, 0.0) / cfg.cvar_alpha
+                    raw_rewards[finished] += (1.0 - cfg.mean_mix) * (utility - returns)
+                running_ep_ret[finished] = 0.0
+            step_rewards = ret_rms.normalize_batch(raw_rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else raw_rewards
             trunc_mask = sb.valid_transition & sb.truncateds & (~sb.terminateds)
             if np.any(trunc_mask):
                 trunc_raw = slice_obs(sb.final_obs, trunc_mask)
@@ -249,20 +269,6 @@ def train_cvar_ppo(
                 valid_mask=sb.valid_transition,
             )
 
-            for slot in range(env.num_envs):
-                if not sb.valid_transition[slot]:
-                    continue
-                ep_step_traces[slot].append(t)
-                running_ep_ret[slot] += float(sb.rewards[slot])
-                if sb.dones[slot]:
-                    ep_r = float(running_ep_ret[slot])
-                    recent_ep_returns.append(ep_r)
-                    if len(recent_ep_returns) > 64:
-                        recent_ep_returns.pop(0)
-                    finished_episodes_in_rollout.append((slot, list(ep_step_traces[slot]), ep_r))
-                    ep_step_traces[slot].clear()
-                    running_ep_ret[slot] = 0.0
-
             steps += valid_count
             last_dones = sb.dones
             for ep_ret, _ in sb.completed_episodes:
@@ -273,33 +279,12 @@ def train_cvar_ppo(
                     ctx.ckpt_mgr.log_scalars(steps, {"train/episode_return": float(ep_ret)})
             obs, mask_batch = sb.obs, sb.action_masks
 
-        if buffer.ptr == 0 or buffer.ptr * env.num_envs < 2:
+        if buffer.ptr == 0:
             break
         n_roll = buffer.ptr
         next_proc = obs_rms.normalize(obs) if obs_rms is not None else obs
         with torch.no_grad():
             next_v = net.get_value(obs_to_tensor(next_proc, env.obs_spec, dev)).cpu().numpy()
-
-        # [AI-Prompt Hook]: Smooth downside CVaR shortfall shaping (Rockafellar-Uryasev / Mean-Semideviation hybrid).
-        # Using EMA of rolling mean/quantile prevents discrete-mode collapse of nu onto a single tail atom.
-        if len(recent_ep_returns) >= 3:
-            batch_q = float(np.quantile(recent_ep_returns, cfg.cvar_alpha))
-            batch_mean = float(np.mean(recent_ep_returns))
-            batch_med = float(np.median(recent_ep_returns))
-            batch_ref = max(batch_q, min(batch_mean, batch_med))
-            cvar_nu = batch_ref if cvar_nu is None else float((1.0 - cfg.nu_ema) * cvar_nu + cfg.nu_ema * batch_ref)
-        if cvar_nu is not None and finished_episodes_in_rollout:
-            alpha_safe = max(float(cfg.cvar_alpha), 0.05)
-            mix = float(np.clip(cfg.mean_mix, 0.0, 1.0))
-            tail_coef = (1.0 - mix) * max(1.0, (1.0 / alpha_safe) - 1.0)
-            for slot, t_list, ep_r in finished_episodes_in_rollout:
-                if not t_list:
-                    continue
-                shortfall = max(0.0, cvar_nu - ep_r)
-                if shortfall > 0.0:
-                    step_penalty = (tail_coef * shortfall) / len(t_list)
-                    for t_idx in t_list:
-                        buffer.rewards[t_idx, slot] -= np.float32(step_penalty)
 
         buffer.compute_returns_and_advantage(next_v, last_dones, gamma=cfg.gamma, gae_lambda=cfg.gae_lambda)
 
@@ -315,7 +300,7 @@ def train_cvar_ppo(
                 with torch.no_grad():
                     kl_hist.append(float(((ratio - 1.0) - log_ratio).mean().item()))
 
-                mb_adv_n = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                mb_adv_n = normalize_advantages(mb_adv)
                 pg_loss1 = -mb_adv_n * ratio
                 pg_loss2 = -mb_adv_n * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
                 pg_loss = torch.max(pg_loss1, pg_loss2).mean()

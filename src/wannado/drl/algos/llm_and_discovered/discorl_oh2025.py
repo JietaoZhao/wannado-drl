@@ -29,7 +29,7 @@ from torch import nn
 from torch.distributions import Categorical, Normal
 from torch.func import functional_call
 
-from wannado.drl.core.networks import _compute_affine_action_bounds, build_mlp
+from wannado.drl.core.networks import _compute_affine_action_bounds, build_mlp, mask_action_scores
 from wannado.drl.core.provenance import resolve_run_optimizations
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
 from wannado.drl.core.utils import eval_mode, resolve_device, set_global_seed
@@ -263,7 +263,7 @@ def train_discorl(
                 _, y_next = functional_call(agent, param_map, (b_next,))
 
         if env.is_discrete:
-            logits = pol_out.masked_fill(~b_mask, -1e8) if b_mask is not None else pol_out
+            logits = mask_action_scores(pol_out, b_mask) if b_mask is not None else pol_out
             dist: Any = Categorical(logits=logits)
             lp = dist.log_prob(b_act)
             ent = dist.entropy()
@@ -313,7 +313,7 @@ def train_discorl(
             with torch.no_grad():
                 pol_out, _ = agent(obs_t)
                 if env.is_discrete:
-                    logits = pol_out.masked_fill(~mask_t, -1e8) if mask_t is not None else pol_out
+                    logits = mask_action_scores(pol_out, mask_t) if mask_t is not None else pol_out
                     act_env: Any = int(Categorical(logits=logits).sample().item())
                 else:
                     std = agent.action_scale * torch.exp(agent.logstd.clamp(-5.0, 2.0)).expand_as(pol_out)
@@ -364,7 +364,7 @@ def train_discorl(
             # Evaluate updated fast_params on the fresh validation trajectory
             pol_val, _ = functional_call(agent, fast_params, (b_obs,))
             if env.is_discrete:
-                logits_v = pol_val.masked_fill(~b_mask, -1e8) if b_mask is not None else pol_val
+                logits_v = mask_action_scores(pol_val, b_mask) if b_mask is not None else pol_val
                 lp_v = Categorical(logits=logits_v).log_prob(b_act)
             else:
                 std_v = agent.action_scale * torch.exp(fast_params["logstd"].clamp(-5.0, 2.0)).expand_as(pol_val)
@@ -406,7 +406,7 @@ def train_discorl(
                 m = (info_in or {}).get("action_mask")
                 if m is not None:
                     m_t = torch.as_tensor(m, device=dev, dtype=torch.bool).unsqueeze(0)
-                    pol_out = pol_out.masked_fill(~m_t, -1e8)
+                    pol_out = mask_action_scores(pol_out, m_t)
                 return int(pol_out.argmax(dim=-1).item())
             return pol_out.squeeze(0).cpu().numpy()
 

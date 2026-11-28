@@ -285,7 +285,7 @@ def train_hil_serl(
 
         sb = env.step_batch(acts)
         valid_count = int(np.sum(sb.valid_transition))
-        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards
+        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards
         replay.add_online_batch(obs, acts, train_rewards, sb.final_obs, sb.terminateds, valid_mask=sb.valid_transition)
         for i in intervened_slots:
             if bool(sb.valid_transition[i]):

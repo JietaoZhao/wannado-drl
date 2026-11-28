@@ -20,7 +20,7 @@ import numpy as np
 
 from wannado.drl.audit.preflight import PreflightReport
 from wannado.drl.core.types import EpisodeEvalStats, TrainResult
-from wannado.drl.core.utils import aggregate_seed_stats
+from wannado.drl.core.utils import aggregate_seed_stats, offline_eval_score
 from wannado.drl.mdp.spec import MDPSpec
 
 
@@ -90,33 +90,24 @@ def audit_drl_rigor(
     rand_base = random_baseline or (preflight_report.random_baseline if preflight_report is not None else None)
     heur_base = heuristic_baseline or (preflight_report.heuristic_baseline if preflight_report is not None else None)
 
-    eval_returns = [
-        r.eval_stats.mean_return
-        for r in seed_results
-        if r.eval_stats is not None
-    ]
-    has_live_eval = len(eval_returns) > 0
-    if not eval_returns:
-        eval_returns = [
-            float(r.learning_curve[-1]["episode_return"])
-            for r in seed_results
-            if r.learning_curve and "episode_return" in r.learning_curve[-1]
-        ]
-    ope_returns = [
-        float(
-            r.train_diagnostics["ope_fqe_value"]
-            if "ope_fqe_value" in r.train_diagnostics
-            else r.train_diagnostics["ope_wis_return"]
-        )
-        for r in seed_results
-        if ("ope_fqe_value" in r.train_diagnostics or "ope_wis_return" in r.train_diagnostics)
-    ]
-    has_ope_eval = len(ope_returns) > 0
-    if not eval_returns and ope_returns:
-        eval_returns = ope_returns
+    live = [(r.seed, r.eval_stats.mean_return) for r in seed_results if r.eval_stats is not None]
+    offline = [(r.seed, value) for r in seed_results if (value := offline_eval_score(r.train_diagnostics)) is not None]
+    has_live_eval = bool(live)
+    has_ope_eval = bool(offline)
+    by_seed: dict[int, list[float]] = {}
+    observations = live or offline
+    for seed_id, score in observations:
+        if math.isfinite(score):
+            by_seed.setdefault(seed_id, []).append(score)
+    if any(not math.isfinite(score) for _, score in observations):
+        red_flags.append("nonfinite_evaluation_metric")
+    checks["all_seeds_evaluated"] = len(by_seed) == len({r.seed for r in seed_results})
+    if not checks["all_seeds_evaluated"]:
+        red_flags.append("incomplete_seed_evaluation")
+    eval_returns = [float(np.mean(values)) for values in by_seed.values()]
     stats = aggregate_seed_stats(eval_returns)
 
-    checks["has_live_or_ope_evaluation"] = bool(has_live_eval or has_ope_eval or eval_returns)
+    checks["has_live_or_ope_evaluation"] = bool(by_seed)
     if not checks["has_live_or_ope_evaluation"]:
         red_flags.append("no_evaluation_metric_recorded")
         recommendations.append(
@@ -128,12 +119,12 @@ def audit_drl_rigor(
         )
 
     # 1. Multi-seed survivorship & variance check (Henderson 2018 / Agarwal 2021)
-    enough_seeds = len(seed_results) >= min_seeds
+    enough_seeds = len(by_seed) >= min_seeds
     checks["multi_seed_count_ok"] = enough_seeds
     if not enough_seeds:
         red_flags.append("single_seed_survivorship_risk")
         recommendations.append(
-            f"Only {len(seed_results)} seed(s) evaluated; run at least {min_seeds} seeds and report IQM + mean ± std."
+            f"Only {len(by_seed)} distinct seed(s) evaluated; run at least {min_seeds} seeds and report IQM + mean ± std."
         )
 
     spread_ok = True
@@ -278,7 +269,12 @@ def audit_drl_rigor(
                     "Policy exceeded safety constraint cost budget; increase Lagrangian multiplier LR or tighten cost limit."
                 )
 
-        if not has_live_eval and has_ope_eval:
+        if r.eval_stats is None and offline_eval_score(diag) is not None:
+            offline_keys = ("ope_ood_zscore", "ope_hcope_lcb_95", "ope_behavior_return", "ope_wdr_return", "ope_fqe_value", "ope_wis_return")
+            if any(diag.get(k) is not None and not math.isfinite(float(diag[k])) for k in offline_keys):
+                policy_health_ok = False
+                if "nonfinite_evaluation_metric" not in red_flags:
+                    red_flags.append("nonfinite_evaluation_metric")
             ood_z = diag.get("ope_ood_zscore")
             if ood_z is not None and float(ood_z) > 4.5:
                 policy_health_ok = False
@@ -324,7 +320,7 @@ def audit_drl_rigor(
         checks=checks,
         seed_stats=stats,
         metrics={
-            "num_seeds": len(seed_results),
+            "num_seeds": len(by_seed),
             "per_seed_eval_returns": eval_returns,
             "random_baseline_mean": rand_base.mean_return if rand_base is not None else None,
             "heuristic_baseline_mean": heur_base.mean_return if heur_base is not None else None,

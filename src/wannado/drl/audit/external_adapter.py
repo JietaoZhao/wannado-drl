@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from wannado.drl.audit.action_contract import PolicyActionError, check_raw_action
 from wannado.drl.audit.preflight import PreflightReport, preflight_env
 from wannado.drl.audit.probes import compute_action_saturation_rate
 from wannado.drl.audit.rigor_auditor import RigorAuditReport, audit_drl_rigor
@@ -81,7 +82,9 @@ class ExternalPolicyWrapper:
         vec_normalize: Any = None,
         obs_rms: Any = None,
         device: str = "cpu",
+        strict_actions: bool = False,
     ) -> None:
+        self.strict_actions = strict_actions
         self.raw_policy = policy
         self.env_adapter = env_adapter
         self.deterministic = bool(deterministic)
@@ -168,7 +171,11 @@ class ExternalPolicyWrapper:
             return _apply_obs_rms(arr, self._obs_rms, clip_obs=self._clip_obs)
         return arr
 
-    def _format_action(self, raw_act: Any) -> Any:
+    def _format_action(self, raw_act: Any, info: dict[str, Any]) -> Any:
+        if self.strict_actions:
+            check_raw_action(self.env_adapter, raw_act, info)
+            if self.env_adapter.is_discrete and self.env_adapter.action_nvec is not None:
+                return self.env_adapter.encode_action(raw_act)
         if self.env_adapter.is_discrete:
             if isinstance(raw_act, np.ndarray):
                 if raw_act.ndim >= 1 and raw_act.size > 1:
@@ -191,7 +198,10 @@ class ExternalPolicyWrapper:
     def __call__(self, obs: Any, info: dict[str, Any] | None = None) -> Any:
         info_dict = info or {}
         if isinstance(self.raw_policy, PolicyBundle):
-            return self.raw_policy(obs, info_dict)
+            action = self.raw_policy(obs, info_dict)
+            if self.strict_actions:
+                check_raw_action(self.env_adapter, action, info_dict)
+            return action
 
         obs_in = self._prepare_obs(obs)
 
@@ -200,7 +210,7 @@ class ExternalPolicyWrapper:
             if self._sb3_accepts_masks and "action_mask" in info_dict:
                 kwargs["action_masks"] = np.asarray(info_dict["action_mask"], dtype=np.bool_)
             act, _ = self.raw_policy.predict(obs_in, **kwargs)
-            return self._format_action(act)
+            return self._format_action(act, info_dict)
 
         if isinstance(self.raw_policy, torch.nn.Module):
             with torch.no_grad():
@@ -221,15 +231,19 @@ class ExternalPolicyWrapper:
                     out = out.mode if hasattr(out, "mode") else out.mean
                 out_np = out.detach().cpu().numpy().squeeze(0)
                 if self.env_adapter.is_discrete and out_np.ndim >= 1 and out_np.size > 1:
+                    if self.strict_actions and (out_np.shape != (self.env_adapter.action_dim,) or not np.isfinite(out_np).all()):
+                        raise PolicyActionError("Discrete policy logits must be finite, with one score for each action.")
                     if "action_mask" in info_dict:
                         mask = np.asarray(info_dict["action_mask"], dtype=np.bool_).reshape(-1)
-                        masked = np.where(mask, out_np.reshape(-1), -1e9)
-                        return int(np.argmax(masked))
+                        if self.strict_actions and mask.size != out_np.size:
+                            raise PolicyActionError("Action mask and policy logits have different lengths.")
+                        masked = np.where(mask, out_np.reshape(-1), -np.inf)
+                        return self._format_action(int(np.argmax(masked)), info_dict)
                     return int(np.argmax(out_np))
-                return self._format_action(out_np)
+                return self._format_action(out_np, info_dict)
 
         raw = self.raw_policy(obs_in, info_dict) if self._callable_takes_info else self.raw_policy(obs_in)
-        return self._format_action(raw)
+        return self._format_action(raw, info_dict)
 
 
 def _snapshot_obs_rms(rms: Any) -> tuple[np.ndarray, np.ndarray, float] | None:
@@ -265,6 +279,7 @@ def wrap_external_policy(
     obs_rms: Any = None,
     sb3_algo: str | None = None,
     device: str = "cpu",
+    strict_actions: bool = False,
 ) -> ExternalPolicyWrapper:
     """Wrap an external policy (SB3, nn.Module, PolicyBundle, checkpoint path, or callable) for evaluation."""
     resolved = _load_external_artifact(policy_or_path, sb3_algo=sb3_algo)
@@ -285,6 +300,7 @@ def wrap_external_policy(
         vec_normalize=vec_normalize,
         obs_rms=obs_rms,
         device=device,
+        strict_actions=strict_actions,
     )
 
 
@@ -300,6 +316,7 @@ def evaluate_external_policy(
     obs_rms: Any = None,
     sb3_algo: str | None = None,
     device: str = "cpu",
+    strict_actions: bool = False,
 ) -> list[TrainResult]:
     """Evaluate one external policy or a sequence of seed checkpoints into TrainResult records."""
     if isinstance(policy_or_policies, (list, tuple)):
@@ -318,6 +335,7 @@ def evaluate_external_policy(
             obs_rms=obs_rms,
             sb3_algo=sb3_algo,
             device=device,
+            strict_actions=strict_actions,
         )
         recorded_actions: list[np.ndarray] = []
 

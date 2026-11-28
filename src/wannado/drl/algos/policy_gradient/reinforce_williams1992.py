@@ -34,7 +34,7 @@ from wannado.drl.core.algo_helpers import (
 from wannado.drl.core.networks import ContinuousActorCritic
 from wannado.drl.core.obs_spec import obs_to_tensor
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import resolve_device, set_global_seed
+from wannado.drl.core.utils import normalize_advantages, resolve_device, set_global_seed
 
 META = AlgoMeta(
     id="reinforce",
@@ -198,6 +198,8 @@ def train_reinforce(
             last_trunc = bool(trunc)
             done = bool(term or trunc)
 
+        if not done and not cfg.use_baseline:
+            break
         returns = np.zeros(len(ep_rews), dtype=np.float32)
         g = 0.0
         if cfg.use_baseline and (last_trunc or not last_term) and not last_term:
@@ -235,8 +237,7 @@ def train_reinforce(
             adv = b_ret
             value_loss = torch.tensor(0.0, device=dev)
 
-        if adv.numel() > 1:
-            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        adv = normalize_advantages(adv)
         policy_loss = -(logprob * adv).mean()
         loss = policy_loss + value_loss - cfg.ent_coef * entropy.mean()
 
@@ -246,7 +247,7 @@ def train_reinforce(
         optimizer.step()
         entropies.append(float(entropy.mean().item()))
 
-        if ep_idx % 5 == 0 or len(learning_curve) == 0 or steps >= cfg.total_timesteps:
+        if done and (ep_idx % 5 == 0 or len(learning_curve) == 0 or steps >= cfg.total_timesteps):
             learning_curve.append({"step": float(steps), "episode_return": float(sum(ep_rews)), "entropy": entropies[-1]})
         maybe_periodic_hooks(
             ctx,

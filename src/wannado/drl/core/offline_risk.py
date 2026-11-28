@@ -12,9 +12,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from wannado.drl.core.networks import QNetwork, TwinQCritic, build_feature_extractor, build_mlp
+from wannado.drl.core.networks import QNetwork, TwinQCritic, build_feature_extractor, build_mlp, mask_action_scores
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
-from wannado.drl.core.utils import hard_update, polyak_update, resolve_device, set_global_seed
+from wannado.drl.core.utils import (
+    hard_update,
+    polyak_update,
+    resolve_device,
+    set_global_seed,
+    validate_bootstrap_options,
+)
 from wannado.drl.core.wrappers import DictRunningMeanStd, OfflineTransitionDataset
 
 
@@ -31,8 +37,12 @@ def compute_cvar(returns: Sequence[float] | np.ndarray, *, alpha: float = 0.05) 
     if arr.size == 0:
         return 0.0
     sorted_vals = np.sort(arr)
-    k = max(1, int(np.ceil(float(alpha) * sorted_vals.size)))
-    return float(np.mean(sorted_vals[:k]))
+    tail_mass = float(alpha) * sorted_vals.size
+    count = int(tail_mass)
+    total = float(np.sum(sorted_vals[:count]))
+    if count < sorted_vals.size:
+        total += (tail_mass - count) * float(sorted_vals[count])
+    return total / tail_mass
 
 
 def compute_sharpe_and_drawdown(
@@ -167,32 +177,15 @@ class PortfolioSimplexWrapper(gym.Wrapper):
 
 def _split_dataset_episodes(dataset: OfflineTransitionDataset) -> list[np.ndarray]:
     n = len(dataset)
-    ep_ids_raw = dataset.extra.get("episode_ids")
-    if ep_ids_raw is not None:
-        ep_ids = np.asarray(ep_ids_raw).reshape(-1)
-        if ep_ids.shape[0] == n:
-            slices: list[np.ndarray] = []
-            start = 0
-            for i in range(1, n):
-                if ep_ids[i] != ep_ids[i - 1]:
-                    slices.append(np.arange(start, i, dtype=np.int64))
-                    start = i
-            slices.append(np.arange(start, n, dtype=np.int64))
-            return slices
-
-    term_idx = np.flatnonzero(dataset.terminateds > 0.5)
-    if term_idx.size > 0:
-        slices = []
-        start = 0
-        for end_i in term_idx:
-            slices.append(np.arange(start, int(end_i) + 1, dtype=np.int64))
-            start = int(end_i) + 1
-        if start < n:
-            slices.append(np.arange(start, n, dtype=np.int64))
-        return slices
-
-    chunk = max(1, min(50, n))
-    return [np.arange(i, min(n, i + chunk), dtype=np.int64) for i in range(0, n, chunk)]
+    if n == 0:
+        return []
+    ends = np.asarray(dataset.terminateds, dtype=bool).reshape(n).copy()
+    if "truncateds" in dataset.extra:
+        ends |= np.asarray(dataset.extra["truncateds"], dtype=bool).reshape(n)
+    if "episode_ids" in dataset.extra:
+        ids = np.asarray(dataset.extra["episode_ids"]).reshape(n)
+        ends[:-1] |= ids[:-1] != ids[1:]
+    return list(np.split(np.arange(n, dtype=np.int64), np.flatnonzero(ends[:-1]) + 1))
 
 
 def _predict_actions_batched(
@@ -282,6 +275,11 @@ class BehaviorPropensityResult:
         }
 
 
+def _gaussian_log_density(actions: np.ndarray, means: np.ndarray, std: np.ndarray) -> np.ndarray:
+    # A diagonal multivariate Gaussian is a product over action dimensions.
+    return -0.5 * np.sum(((actions - means) / std) ** 2 + 2 * np.log(std) + np.log(2 * np.pi), axis=-1)
+
+
 def fit_behavior_propensity(
     dataset: OfflineTransitionDataset,
     *,
@@ -294,15 +292,8 @@ def fit_behavior_propensity(
 ) -> BehaviorPropensityResult:
     """Fit parametric behavior policy ``hat_pi_beta(a | s)`` over ``OfflineTransitionDataset`` for WDR & OOD auditing."""
     n = len(dataset)
-    if n < 2:
-        return BehaviorPropensityResult(
-            is_discrete=dataset.is_discrete,
-            action_dim=dataset.action_dim,
-            behavior_probs=np.ones(n, dtype=np.float64),
-            pred_means_or_probs=np.ones((n, dataset.action_dim), dtype=np.float64),
-            pred_stds=None if dataset.is_discrete else np.ones((n, dataset.action_dim), dtype=np.float64),
-            logged_actions=np.asarray(dataset.actions),
-        )
+    if n == 0:
+        raise ValueError("Fitting behavior propensity requires at least one transition.")
 
     rng = set_global_seed(seed)
     dev = resolve_device(device)
@@ -329,7 +320,7 @@ def fit_behavior_propensity(
                 bm = torch.as_tensor(masks_all[idx], device=dev, dtype=torch.bool)
                 has_v = bm.any(dim=1, keepdim=True)
                 bm = torch.where(has_v, bm, torch.ones_like(bm))
-                logits = logits.masked_fill(~bm, -1e9)
+                logits = mask_action_scores(logits, bm)
             loss = F.cross_entropy(logits, ba)
             opt.zero_grad()
             loss.backward()
@@ -343,7 +334,7 @@ def fit_behavior_propensity(
                 fm = torch.as_tensor(masks_all, device=dev, dtype=torch.bool)
                 has_v = fm.any(dim=1, keepdim=True)
                 fm = torch.where(has_v, fm, torch.ones_like(fm))
-                full_logits = full_logits.masked_fill(~fm, -1e9)
+                full_logits = mask_action_scores(full_logits, fm)
             probs_mat = F.softmax(full_logits, dim=-1).cpu().numpy().astype(np.float64)
             beh_probs = np.clip(probs_mat[np.arange(n), np.clip(acts_all, 0, dataset.action_dim - 1)], 1e-4, 1.0)
         return BehaviorPropensityResult(
@@ -376,8 +367,7 @@ def fit_behavior_propensity(
         mu_f, ls_f = c_net(full_o)
         mu_np = mu_f.cpu().numpy().astype(np.float64)
         std_np = np.maximum(torch.exp(ls_f).cpu().numpy().astype(np.float64), 0.1)
-        z_logged = np.mean(((acts_c.astype(np.float64) - mu_np) / std_np) ** 2, axis=-1)
-        beh_probs_c = np.clip(np.exp(-0.5 * z_logged), 1e-4, 1.0)
+        beh_probs_c = np.exp(_gaussian_log_density(acts_c, mu_np, std_np))
     return BehaviorPropensityResult(
         is_discrete=False,
         action_dim=dataset.action_dim,
@@ -389,38 +379,50 @@ def fit_behavior_propensity(
 
 
 def _bootstrap_episode_lcb(
-    values: np.ndarray,
+    n: int,
+    estimate: Callable[[np.ndarray], float],
     *,
-    weights: np.ndarray | None = None,
     n_bootstrap: int = 400,
     seed: int = 42,
 ) -> tuple[float, float, float]:
-    """Compute (ci_low_95, ci_high_95, one_sided_lcb_95) across episode estimates."""
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
-    if arr.size == 0:
-        return 0.0, 0.0, 0.0
-    if arr.size == 1:
-        v = float(arr[0])
-        return v, v, v
+    """Episode percentile interval, conditional on the supplied fitted nuisance models."""
+    validate_bootstrap_options(0.95, n_bootstrap)
+    if n == 1:
+        # One trajectory identifies a point estimate but cannot measure between-episode variation.
+        return float("nan"), float("nan"), float("nan")
     rng = np.random.default_rng(seed)
-    m = arr.size
-    boots = np.empty(max(50, int(n_bootstrap)), dtype=np.float64)
-    w_arr = np.asarray(weights, dtype=np.float64).reshape(-1) if weights is not None else None
-    for b in range(boots.size):
-        idx = rng.integers(0, m, size=m)
-        if w_arr is not None:
-            wb = w_arr[idx]
-            w_s = float(np.sum(wb))
-            boots[b] = float(np.sum(wb * arr[idx]) / w_s) if w_s > 1e-12 else float(np.mean(arr[idx]))
-        else:
-            boots[b] = float(np.mean(arr[idx]))
-    ci_lo = float(np.quantile(boots, 0.025))
-    ci_hi = float(np.quantile(boots, 0.975))
-    lcb_95 = float(np.quantile(boots, 0.05))
-    return ci_lo, ci_hi, lcb_95
+    boots = [estimate(rng.integers(0, n, size=n)) for _ in range(n_bootstrap)]
+    lo, hi, lcb = np.quantile(boots, [0.025, 0.975, 0.05])
+    return float(lo), float(hi), float(lcb)
 
 
-def _compute_step_importance_ratios(
+def _normalized_log_weights(log_weights: np.ndarray) -> np.ndarray:
+    """Use a distinct offset per time step (scalar for trajectory WIS)."""
+    peak = np.max(log_weights, axis=0)
+    if np.any(~np.isfinite(peak)):
+        raise ValueError("Importance sampling requires at least one supported trajectory at each evaluated step.")
+    weights = np.exp(log_weights - peak)
+    return weights / weights.sum(axis=0)
+
+
+def _soft_action_distribution(
+    preds: np.ndarray, action_dim: int, action_masks: Any, epsilon: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    n = preds.size
+    masks = np.ones((n, action_dim), dtype=bool) if action_masks is None else np.asarray(action_masks, dtype=bool)
+    if masks.shape != (n, action_dim):
+        raise ValueError("action_masks must have one row per transition and one column per action.")
+    masks = masks | ~masks.any(axis=1, keepdims=True)
+    rows = np.arange(n)
+    if np.any((preds < 0) | (preds >= action_dim)) or not np.all(masks[rows, preds]):
+        raise ValueError("Target actions must lie in the action mask.")
+    alternatives = masks.sum(axis=1) - 1
+    probs = masks * (epsilon / np.maximum(alternatives, 1))[:, None]
+    probs[rows, preds] = np.where(alternatives == 0, 1.0, 1.0 - epsilon)
+    return probs, masks
+
+
+def _step_log_importance_ratios(
     dataset: OfflineTransitionDataset,
     pred_actions: np.ndarray,
     *,
@@ -428,32 +430,43 @@ def _compute_step_importance_ratios(
     soft_eps: float = 0.05,
     propensity: BehaviorPropensityResult | None = None,
 ) -> np.ndarray:
+    if not np.isfinite(clip_rho) or clip_rho <= 0 or not 0 <= soft_eps <= 1:
+        raise ValueError("clip_rho must be positive and finite, and soft_eps must lie in [0, 1].")
     n = len(dataset)
-    b_probs_raw = dataset.extra.get("behavior_probs")
-    if b_probs_raw is not None:
-        b_probs = np.clip(np.asarray(b_probs_raw, dtype=np.float64).reshape(-1), 1e-4, 1.0)
-    elif propensity is not None:
-        b_probs = propensity.behavior_probs
-    else:
+    recorded = dataset.extra.get("behavior_probs")
+    if recorded is None and propensity is None:
         propensity = fit_behavior_propensity(dataset, num_steps=60)
-        b_probs = propensity.behavior_probs
 
     if dataset.is_discrete:
-        logged = dataset.actions.astype(np.int64).reshape(-1)
-        preds = np.asarray(pred_actions, dtype=np.int64).reshape(-1)
-        eval_probs = np.where(logged == preds, 1.0 - soft_eps, soft_eps / max(1, dataset.action_dim - 1))
-        return np.clip(eval_probs / b_probs, 0.0, float(clip_rho))
+        logged = dataset.actions.astype(np.int64).reshape(n)
+        preds = np.asarray(pred_actions, dtype=np.int64).reshape(n)
+        probs, masks = _soft_action_distribution(preds, dataset.action_dim, dataset.extra.get("action_masks"), soft_eps)
+        rows = np.arange(n)
+        if np.any((logged < 0) | (logged >= dataset.action_dim)):
+            raise ValueError("Logged actions are outside the discrete action space.")
+        if not np.all(masks[rows, logged]):
+            raise ValueError("Logged actions must lie in their recorded action masks.")
+        with np.errstate(divide="ignore"):
+            target_log = np.log(probs[rows, logged])
+    else:
+        logged_actions = dataset.actions.astype(np.float64).reshape(n, dataset.action_dim)
+        pred_means = np.asarray(pred_actions, dtype=np.float64).reshape(n, dataset.action_dim)
+        std = np.maximum(
+            propensity.pred_stds if propensity is not None and propensity.pred_stds is not None
+            else np.std(logged_actions, axis=0), 0.1,
+        )
+        target_log = _gaussian_log_density(logged_actions, pred_means, std)
+        if recorded is None and propensity is not None and propensity.pred_stds is not None:
+            behavior_log = _gaussian_log_density(logged_actions, propensity.pred_means_or_probs, std)
+            return np.minimum(target_log - behavior_log, np.log(clip_rho))
 
-    act_mat = dataset.actions.astype(np.float64).reshape(n, dataset.action_dim)
-    pred_mat = np.asarray(pred_actions, dtype=np.float64).reshape(n, dataset.action_dim)
-    scale = (
-        np.maximum(propensity.pred_stds, 0.1)
-        if propensity is not None and propensity.pred_stds is not None
-        else np.maximum(np.std(act_mat, axis=0), 0.1)
-    )
-    dist_sq = np.mean(((pred_mat - act_mat) / scale) ** 2, axis=-1)
-    raw_rho = np.exp(-0.5 * dist_sq) / b_probs
-    return np.clip(raw_rho, 1e-3, float(clip_rho))
+    if recorded is None:
+        assert propensity is not None
+        recorded = propensity.behavior_probs
+    behavior = np.asarray(recorded, dtype=np.float64).reshape(n)
+    if np.any(~np.isfinite(behavior)) or np.any(behavior <= 0) or (dataset.is_discrete and np.any(behavior > 1)):
+        raise ValueError("Logged behavior probabilities/densities must be positive, finite and valid for the action space.")
+    return np.minimum(target_log - np.log(behavior), np.log(clip_rho))
 
 
 def evaluate_offline_wis(
@@ -466,26 +479,21 @@ def evaluate_offline_wis(
     alpha_cvar: float = 0.05,
     propensity: BehaviorPropensityResult | None = None,
 ) -> dict[str, float]:
-    """Estimate Off-Policy Value via batched Self-Normalized Weighted Importance Sampling (WIS) with 95% LCB."""
+    """Estimate WIS for an epsilon-soft discrete or Gaussian-smoothed continuous target.
+
+    Continuous targets use diagonal Gaussian densities around the predicted action,
+    with fitted behavior scales or empirical action scales (minimum 0.1).
+    Intervals resample trajectories conditional on the fitted model and clipping.
+    """
     n = len(dataset)
     if n == 0:
-        return {
-            "behavior_return": 0.0,
-            "wis_return": 0.0,
-            "wis_ci_low": 0.0,
-            "wis_ci_high": 0.0,
-            "wis_lcb_95": 0.0,
-            "effective_sample_size": 0.0,
-            "ess_fraction": 0.0,
-            "cvar_alpha": 0.0,
-            "num_episodes": 0.0,
-        }
+        raise ValueError("OPE requires at least one observed transition.")
 
     episodes = _split_dataset_episodes(dataset)
     masks_raw = dataset.extra.get("action_masks")
     masks_arr = np.asarray(masks_raw, dtype=np.bool_) if masks_raw is not None else None
     pred_acts = _predict_actions_batched(policy_fn, dataset.obs, masks_arr, dataset)
-    step_rhos = _compute_step_importance_ratios(
+    step_log_rhos = _step_log_importance_ratios(
         dataset, pred_acts, clip_rho=clip_rho, soft_eps=soft_eps, propensity=propensity
     )
 
@@ -495,16 +503,21 @@ def evaluate_offline_wis(
         rews = dataset.rewards[idx].astype(np.float64)
         discounts = float(gamma) ** np.arange(rews.size, dtype=np.float64)
         beh_returns.append(float(np.sum(discounts * rews)))
-        rhos_ep = np.clip(step_rhos[idx], 1e-6, float(clip_rho))
-        ep_log_weights.append(float(np.clip(np.sum(np.log(rhos_ep)), -50.0, 50.0)))
+        ep_log_weights.append(float(step_log_rhos[idx].sum()))
 
     beh_arr = np.asarray(beh_returns, dtype=np.float64)
     log_w_arr = np.asarray(ep_log_weights, dtype=np.float64)
-    w_arr = np.exp(log_w_arr - float(np.max(log_w_arr)))
-    w_sum = max(float(np.sum(w_arr)), 1e-12)
-    wis_ret = float(np.sum(w_arr * beh_arr) / w_sum)
-    ess = float((w_sum * w_sum) / max(float(np.sum(w_arr * w_arr)), 1e-12))
-    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(beh_arr, weights=w_arr)
+    weights = _normalized_log_weights(log_w_arr)
+    wis_ret = float(weights @ beh_arr)
+    ess = 1.0 / float(weights @ weights)
+
+    def resampled_wis(idx: np.ndarray) -> float:
+        if np.all(np.isneginf(log_w_arr[idx])):
+            # The ratio estimator is undefined for this resample.
+            return float("nan")
+        return float(_normalized_log_weights(log_w_arr[idx]) @ beh_arr[idx])
+
+    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(len(episodes), resampled_wis)
     return {
         "behavior_return": float(np.mean(beh_arr)) if beh_arr.size else 0.0,
         "wis_return": wis_ret,
@@ -529,6 +542,7 @@ def _fit_fqe_models(
     batch_size: int,
     seed: int,
     device: str,
+    wdr_epsilon: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """Fit FQE Q-model in batched vectorized mode and return (init_v, q_sa_all, v_s_all, v_next_all, tail_mse)."""
     n = len(dataset)
@@ -542,7 +556,7 @@ def _fit_fqe_models(
     next_obs_norm = obs_rms.normalize(dataset.next_obs)
 
     masks_raw = dataset.extra.get("action_masks")
-    next_masks_raw = dataset.extra.get("next_action_masks", masks_raw)
+    next_masks_raw = dataset.extra.get("next_action_masks")
     masks_arr = np.asarray(masks_raw, dtype=np.bool_) if masks_raw is not None else None
     next_masks_arr = np.asarray(next_masks_raw, dtype=np.bool_) if next_masks_raw is not None else None
 
@@ -592,6 +606,11 @@ def _fit_fqe_models(
             q_sa = q_mat.gather(1, torch.as_tensor(data_a_all, device=dev).unsqueeze(1)).squeeze(1).cpu().numpy()
             v_s = q_mat.gather(1, torch.as_tensor(b_ca_all, device=dev).unsqueeze(1)).squeeze(1).cpu().numpy()
             v_next = nq_mat.gather(1, torch.as_tensor(b_na_all, device=dev).unsqueeze(1)).squeeze(1).cpu().numpy()
+            if wdr_epsilon is not None:
+                p_s, _ = _soft_action_distribution(b_ca_all, dataset.action_dim, masks_arr, wdr_epsilon)
+                p_next, _ = _soft_action_distribution(b_na_all, dataset.action_dim, next_masks_arr, wdr_epsilon)
+                v_s = np.sum(p_s * q_mat.cpu().numpy(), axis=1)
+                v_next = np.sum(p_next * nq_mat.cpu().numpy(), axis=1)
             init_vals = v_s[init_indices] if init_indices.size else np.zeros(0, dtype=np.float64)
         return init_vals, q_sa, v_s, v_next, float(np.mean(mses[-10:])) if mses else 0.0
 
@@ -636,6 +655,13 @@ def _fit_fqe_models(
         v_s = torch.min(vq1, vq2).squeeze(-1).cpu().numpy()
         nq1, nq2 = q_net_c(no_all_t, torch.as_tensor(b_na_c_all, device=dev))
         v_next = torch.min(nq1, nq2).squeeze(-1).cpu().numpy()
+        if wdr_epsilon is not None:
+            # For a Gaussian centred at mu, A and 2*mu-A have the same law.
+            # This odd control has exactly zero expectation even for nonlinear Q.
+            mirror = 2 * b_ca_c_all - dataset.actions.astype(np.float32)
+            mq1, mq2 = q_net_c(o_all_t, torch.as_tensor(mirror, device=dev))
+            q_mirror = torch.min(mq1, mq2).squeeze(-1).cpu().numpy()
+            q_sa = v_s + 0.5 * (q_sa - q_mirror)
         init_vals = v_s[init_indices] if init_indices.size else np.zeros(0, dtype=np.float64)
     return init_vals, q_sa, v_s, v_next, float(np.mean(mses[-10:])) if mses else 0.0
 
@@ -655,18 +681,8 @@ def evaluate_offline_fqe(
 ) -> dict[str, float]:
     """Batched Fitted Q-Evaluation (FQE; Le et al. 2019) with bootstrap 95% CI & LCB."""
     n = len(dataset)
-    if n < 2:
-        return {
-            "fqe_initial_value": 0.0,
-            "fqe_mean_q": 0.0,
-            "fqe_ci_low": 0.0,
-            "fqe_ci_high": 0.0,
-            "fqe_lcb_95": 0.0,
-            "fqe_cvar_alpha": 0.0,
-            "fqe_bellman_mse": 0.0,
-            "behavior_return": 0.0,
-            "num_episodes": 0.0,
-        }
+    if n == 0:
+        raise ValueError("OPE requires at least one observed transition.")
 
     episodes = _split_dataset_episodes(dataset)
     beh_returns = [
@@ -676,7 +692,7 @@ def evaluate_offline_fqe(
     init_vals, _, v_s, _, tail_mse = _fit_fqe_models(
         dataset, policy_fn, gamma=gamma, num_steps=num_steps, hidden_dims=hidden_dims, lr=lr, batch_size=batch_size, seed=seed, device=device
     )
-    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(init_vals, seed=seed)
+    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(len(init_vals), lambda idx: float(np.mean(init_vals[idx])), seed=seed)
     return {
         "fqe_initial_value": float(np.mean(init_vals)) if len(init_vals) else 0.0,
         "fqe_mean_q": float(np.mean(v_s[:512])) if len(v_s) else 0.0,
@@ -701,61 +717,48 @@ def evaluate_offline_wdr(
     n_bootstrap: int = 400,
     propensity: BehaviorPropensityResult | None = None,
 ) -> dict[str, float]:
-    """Weighted Doubly Robust (WDR; Thomas & Brunskill 2016 / Jiang & Li 2016) OPE with 95% HCOPE LCB."""
+    """Weighted DR with a one-sided episode-bootstrap bound conditional on fitted nuisance models."""
     n = len(dataset)
-    if n < 2:
-        return {
-            "wdr_return": 0.0,
-            "wdr_ci_low": 0.0,
-            "wdr_ci_high": 0.0,
-            "wdr_lcb_95": 0.0,
-            "fqe_initial_value": 0.0,
-            "effective_sample_size": 0.0,
-            "ess_fraction": 0.0,
-            "behavior_return": 0.0,
-            "num_episodes": 0.0,
-        }
+    if n == 0:
+        raise ValueError("OPE requires at least one observed transition.")
 
     episodes = _split_dataset_episodes(dataset)
     masks_raw = dataset.extra.get("action_masks")
     masks_arr = np.asarray(masks_raw, dtype=np.bool_) if masks_raw is not None else None
     pred_acts = _predict_actions_batched(policy_fn, dataset.obs, masks_arr, dataset)
-    step_rhos = _compute_step_importance_ratios(dataset, pred_acts, clip_rho=clip_rho, propensity=propensity)
-    init_vals, q_sa, v_s, v_next, _ = _fit_fqe_models(
-        dataset, policy_fn, gamma=gamma, num_steps=num_fqe_steps, hidden_dims=(64, 64), lr=5e-4, batch_size=64, seed=seed, device="auto"
+    epsilon = 0.05
+    step_log_rhos = _step_log_importance_ratios(dataset, pred_acts, clip_rho=clip_rho, soft_eps=epsilon, propensity=propensity)
+    init_vals, q_sa, _, v_next, _ = _fit_fqe_models(
+        dataset, policy_fn, gamma=gamma, num_steps=num_fqe_steps, hidden_dims=(64, 64), lr=5e-4, batch_size=64, seed=seed, device="auto", wdr_epsilon=epsilon
     )
 
     max_h = max(ep.size for ep in episodes)
     m = len(episodes)
-    # Build per-episode log cumulative ratios padded across horizon
-    cum_rhos = np.zeros((m, max_h), dtype=np.float64)
-    beh_returns = np.zeros(m, dtype=np.float64)
-    ep_final_w = np.zeros(m, dtype=np.float64)
-    for e_i, idx in enumerate(episodes):
-        rews = dataset.rewards[idx].astype(np.float64)
-        beh_returns[e_i] = float(np.sum((float(gamma) ** np.arange(rews.size, dtype=np.float64)) * rews))
-        log_r = np.cumsum(np.log(np.clip(step_rhos[idx], 1e-6, float(clip_rho))))
-        log_r = np.clip(log_r, -30.0, 30.0)
-        cum_rhos[e_i, : rews.size] = np.exp(log_r)
-        ep_final_w[e_i] = cum_rhos[e_i, rews.size - 1]
+    log_weights = np.empty((m, max_h), dtype=np.float64)
+    discounted_td = np.zeros((m, max_h), dtype=np.float64)
+    beh_returns = np.empty(m, dtype=np.float64)
+    for i, idx in enumerate(episodes):
+        discounts = float(gamma) ** np.arange(idx.size)
+        cumulative = np.cumsum(step_log_rhos[idx])
+        log_weights[i, :idx.size] = cumulative
+        # An absorbing zero-reward continuation has likelihood ratio one.
+        log_weights[i, idx.size:] = cumulative[-1]
+        beh_returns[i] = float(discounts @ dataset.rewards[idx])
+        residuals = (
+            dataset.rewards[idx].astype(np.float64)
+            + float(gamma) * (1.0 - dataset.terminateds[idx]) * v_next[idx] - q_sa[idx]
+        )
+        discounted_td[i, :idx.size] = discounts * residuals
 
-    # Normalize each step t across active episodes (stabilized WDR)
-    mean_rho_t = np.maximum(np.mean(cum_rhos, axis=0), 1e-12)
-    ep_wdr_vals = np.zeros(m, dtype=np.float64)
-    for e_i, idx in enumerate(episodes):
-        v0 = float(v_s[idx[0]])
-        acc = v0
-        for t_pos, step_i in enumerate(idx):
-            w_it = float(cum_rhos[e_i, t_pos] / mean_rho_t[t_pos])
-            td_resid = float(dataset.rewards[step_i]) + float(gamma) * (1.0 - float(dataset.terminateds[step_i])) * float(v_next[step_i]) - float(q_sa[step_i])
-            acc += (float(gamma) ** t_pos) * w_it * td_resid
-        ep_wdr_vals[e_i] = acc
+    def estimate(idx: np.ndarray) -> float:
+        weights = _normalized_log_weights(log_weights[idx])
+        return float(np.mean(init_vals[idx]) + np.sum(weights * discounted_td[idx]))
 
-    w_sum = max(float(np.sum(ep_final_w)), 1e-12)
-    ess = float((w_sum * w_sum) / max(float(np.sum(ep_final_w * ep_final_w)), 1e-12))
-    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(ep_wdr_vals, n_bootstrap=n_bootstrap, seed=seed)
+    final_weights = _normalized_log_weights(log_weights[:, -1])
+    ess = 1.0 / float(final_weights @ final_weights)
+    ci_lo, ci_hi, lcb_95 = _bootstrap_episode_lcb(m, estimate, n_bootstrap=n_bootstrap, seed=seed)
     return {
-        "wdr_return": float(np.mean(ep_wdr_vals)),
+        "wdr_return": estimate(np.arange(m)),
         "wdr_ci_low": ci_lo,
         "wdr_ci_high": ci_hi,
         "wdr_lcb_95": lcb_95,
@@ -776,7 +779,12 @@ def evaluate_offline_ope(
     seed: int = 42,
     fqe_steps: int = 120,
 ) -> dict[str, Any]:
-    """Run unified HCOPE Off-Policy Evaluation (Propensity + WIS + FQE + WDR + OOD audit + subgroups)."""
+    """Run fitted OPE and a conditional trajectory-bootstrap lower-bound diagnostic."""
+    if len(dataset) == 0:
+        raise ValueError("Unified OPE requires at least one observed transition.")
+    episodes = _split_dataset_episodes(dataset)
+    if len(episodes) < 2:
+        raise ValueError("Unified OPE requires at least two episodes for a trajectory-bootstrap interval.")
     propensity = fit_behavior_propensity(dataset, num_steps=min(80, max(20, fqe_steps)), seed=seed)
     masks_raw = dataset.extra.get("action_masks")
     masks_arr = np.asarray(masks_raw, dtype=np.bool_) if masks_raw is not None else None
@@ -793,8 +801,13 @@ def evaluate_offline_ope(
     if groups_raw is not None:
         g_arr = np.asarray(groups_raw).reshape(-1)
         if g_arr.shape[0] == len(dataset):
-            for g in sorted({str(x) for x in g_arr}):
-                idx = np.flatnonzero(g_arr.astype(str) == g)
+            labels = g_arr.astype(str)
+            # A subgroup estimand covers contiguous segments in the original logs.
+            starts = np.r_[True, labels[1:] != labels[:-1]]
+            starts[[ep[0] for ep in episodes]] = True
+            segment_ids = np.cumsum(starts)
+            for g in sorted(set(labels.tolist())):
+                idx = np.flatnonzero(labels == g)
                 if idx.size == 0:
                     continue
                 sub_ds = OfflineTransitionDataset(
@@ -809,14 +822,15 @@ def evaluate_offline_ope(
                     action_high=dataset.action_high,
                     obs_spec=dataset.obs_spec,
                     extra={
-                        k: v[idx]
-                        for k, v in dataset.extra.items()
-                        if k != "group_labels" and isinstance(v, np.ndarray) and v.shape[0] == len(dataset)
+                        **{k: v[idx] for k, v in dataset.extra.items()
+                           if k != "group_labels" and isinstance(v, np.ndarray) and v.ndim and v.shape[0] == len(dataset)},
+                        "episode_ids": segment_ids[idx],
                     },
                 )
                 sub_wis = evaluate_offline_wis(sub_ds, policy_fn, gamma=gamma, alpha_cvar=alpha_cvar)
                 subgroups[g] = {
                     "count": float(idx.size),
+                    "num_segments": sub_wis["num_episodes"],
                     "mean_reward": float(np.mean(sub_ds.rewards)),
                     "behavior_return": sub_wis["behavior_return"],
                     "wis_return": sub_wis["wis_return"],
@@ -829,6 +843,7 @@ def evaluate_offline_ope(
         "wdr": wdr,
         "ood_audit": ood_audit,
         "hcope_lcb_95": hcope_lcb,
+        "interval_method": "trajectory_percentile_bootstrap_conditional_on_fitted_models",
         "primary_ope_value": wdr["wdr_return"] if wdr["num_episodes"] > 0 else (fqe["fqe_initial_value"] if fqe["num_episodes"] > 0 else wis["wis_return"]),
         "behavior_return": fqe["behavior_return"],
         "subgroups": subgroups,

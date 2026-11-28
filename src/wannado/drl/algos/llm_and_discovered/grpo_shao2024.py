@@ -161,14 +161,14 @@ def train_grpo(
 
         for _ in range(cfg.update_epochs):
             new_lps, entropy = model.sequence_logprobs_and_entropy(prompts_t, responses_t, temperature=cfg.temperature)
-            ratio = torch.exp(new_lps - old_lps)
+            ratio = torch.exp((new_lps - old_lps).masked_fill(~valid_mask.bool(), 0.0))
             # [AI-Prompt Hook]: GRPO clipped token surrogate + unbiased k3 KL divergence to frozen reference.
             pg_1 = ratio * adv_t
             pg_2 = torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef) * adv_t
             pg_obj = torch.min(pg_1, pg_2)
 
-            log_ratio_ref = ref_lps - new_lps
-            kl_k3 = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0
+            log_ratio_ref = (ref_lps - new_lps).masked_fill(~valid_mask.bool(), 0.0)
+            kl_k3 = torch.expm1(log_ratio_ref) - log_ratio_ref
             loss = -((pg_obj - cfg.kl_coef * kl_k3) * valid_mask).sum() / mask_denom
 
             optimizer.zero_grad()

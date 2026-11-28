@@ -1,18 +1,76 @@
 # WannaDo Series: AI-Native Clean-Style Deep Reinforcement Learning Platform — `wannado-drl`
 
-> Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.2.0`**
+> Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.3.0`**
 
-[![Version](https://img.shields.io/badge/version-1.2.0-2563eb)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
 [![Families](https://img.shields.io/badge/families-8%20RL%20taxonomy-7c3aed)](#8-family-algorithm-taxonomy--verified-lineage-30-algorithms)
 [![Algorithms](https://img.shields.io/badge/executable%20algos-30%20single--file-059669)](#8-family-algorithm-taxonomy--verified-lineage-30-algorithms)
 [![License: MIT](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
 
-*"Wanna do a deep reinforcement learning?"* 
+## Review an existing policy
 
-*“Install the library and just say 'I wanna do a deep reinforcement learning for...' to your AI agent”*
+Keep your simulator, training code and checkpoint. Use `accept` to evaluate a fixed policy against random actions and a human-authored operating rule on matched episodes. The output gives reviewers the seed-level differences, the scope of the decision and the reasons to hold a candidate. Problem formulation, reward, business KPIs and the choice of operating rule remain yours.
 
-*“Built-in verification gates catch future-leakage bugs, unfrozen SB3 normalization, fake convergence, and unsafe policies before shipping”*
+With `wannado-drl` installed, a complete first review takes one command:
+
+```bash
+wannado-drl accept --example inventory --out ./drl_lab/inventory-review
+```
+
+Open the HTML path printed by the command. The inventory fixture simulates 28 days of booked and walk-in orders, replenishment, lost sales and holding costs. A fixed PyTorch order controller competes with random orders and a standing reorder-to-12 rule. These are simulated operations. The evidence describes this controller across environment seeds; independent training runs and physical deployment require separate evidence.
+
+For your own asset, expose two small factories in a **trusted local Python file**. For example:
+
+```python
+# review_interface.py — use your application's existing factories
+from my_project.inventory import make_env, load_frozen_controller, reorder_rule
+
+make_policy = load_frozen_controller
+heuristic_fn = reorder_rule
+task_name = "Warehouse controller qualification"
+```
+
+```bash
+wannado-drl accept --interface ./review_interface.py --seeds 10 20 30 --episodes 10 --out ./drl_lab/review-001
+```
+
+A factory can return a PyTorch module or a callable. To load a saved WannaDo PolicyBundle, pass `--policy ./policy.pt`. For a Stable-Baselines3 archive, install its original SB3 dependencies and use `--policy ./policy.zip --sb3-algo PPO`. Preserve the observation transforms used in training. The CLI returns 0 for an accepted evaluation, 1 for a measured hold and 2 for an input or delivery error. Each output directory represents one review. For authenticated handoff, provide a secret via your environment and pass `--signing-key-env DRL_REVIEW_KEY`.
+
+### Receive a package and compare candidates
+
+A recipient can move or copy the entire directory. The following commands authenticate its contents, then compare a newly audited candidate with the approved reference:
+
+```bash
+wannado-drl review ./drl_lab/review-001 --require-signature --signing-key-env DRL_REVIEW_KEY
+wannado-drl review ./drl_lab/review-002 --baseline ./drl_lab/review-001 --max-return-drop 0 --require-signature --signing-key-env DRL_REVIEW_KEY
+```
+
+A valid package may record a policy that was held. The comparison checks comparable episode blocks, environment and controls before applying the margin to each seed. Declare `reward_unit` on your interface in the units in which your team approves changes. List local scenario data, configuration and supporting model-independent simulator code as `environment_files = ["scenario.json", "dynamics.py"]`. The comparison binds the recorded inputs; pin remote services and runtime dependencies separately. Set a genuine Gymnasium episode horizon; `--max-episode-steps` bounds evaluation if an invalid simulator keeps running.
+
+For a discrete or continuous policy trained with vector observation normalization, export the frozen transformation in your training environment:
+
+```python
+from wannado.drl.audit.policy_normalization import save_frozen_normalization
+
+save_frozen_normalization(model.get_vec_normalize_env(), "frozen_obs.json")
+```
+
+Pass `--normalization ./frozen_obs.json` alongside the checkpoint and expose the raw-observation environment. A previously saved SB3 VecNormalize can be loaded in your trusted training project and exported the same way. The evidence records the transformation's digest. A PolicyBundle with embedded normalization should use its own preprocessing.
+
+### Hand an approved checkpoint to a shadow runner
+
+For simulator stress testing, mark your trusted interface with `simulation_only = True`. Run `accept` with `--stress` to evaluate the fixed policy under latency, sensor and actuator perturbations. If your simulator supplies a cost at every step, set `--cost-limit` in cumulative episode-cost units. Review the per-scenario results and measured violations. This declaration identifies the caller-provided simulator; the operator controls physical isolation.
+
+For an accepted **feed-forward WannaDo PolicyBundle**, record raw observations from your simulator or existing logs. Store them in a NumPy archive, for example `np.savez("replay.npz", observations=raw_obs)`. Use float32 for vector inputs and the policy's original image dtype for images. Supply the matching `action_masks` array if the policy was evaluated with masks. Preserve the untouched replay file for independent comparison. Existing offline NPZ datasets can be opened with `OfflineTransitionDataset.load(path)`; an installed Minari dataset can be adapted with `OfflineTransitionDataset.from_minari(dataset)`. For compatible array observations, save `dataset.obs` as the replay's `observations` entry and include the recorded masks separately when required. Replay parity does not estimate the return of an unexecuted policy.
+
+```bash
+wannado-drl accept --interface ./review_interface.py --policy ./agent.pt --stress --out ./drl_lab/qualified --signing-key-env DRL_REVIEW_KEY
+wannado-drl handoff --review ./drl_lab/qualified --policy ./agent.pt --replay ./replay.npz --out ./drl_lab/shadow --require-stress --signing-key-env DRL_REVIEW_KEY
+wannado-drl review ./drl_lab/shadow --source-review ./drl_lab/qualified --signing-key-env DRL_REVIEW_KEY
+```
+
+The handoff binds the accepted checkpoint, normalization, replay and reloaded TorchScript binary in a signed manifest. It compares discrete actions exactly and continuous actions with the recorded tolerance. A held policy, substituted checkpoint or failed replay cannot produce a new handoff. The optional stress requirement must be set by the operator when their qualification protocol calls for it. The delivered scope covers offline action parity and shadow inference. Hardware commissioning and the choice of safety constraints remain with the system owner.
 
 `wannado-drl` is an **AI-focused Deep Reinforcement Learning platform** built around four pillars:
 

@@ -2,6 +2,19 @@
 
 All notable changes to `wannado-drl` will be documented in this file.
 
+## [1.3.0] - 2026-11-28
+
+### Added
+- **Fixed-Policy Qualification, Offline Review & Authenticated Handoff (`audit/policy_acceptance.py`, `audit/policy_stress.py`, `audit/policy_normalization.py`, `audit/action_contract.py`, `reporter/acceptance.py`, `deploy/handoff.py`, `cli_acceptance.py`)**:
+  - Added `wannado-drl accept` to qualify fixed external checkpoints against random actions and user-authored operating rules on matched episodes, including a built-in `--example inventory` fixture (`workspace/inventory_example.py`) and optional `--stress` perturbations across declared simulators.
+  - Added `wannado-drl review` to inspect and verify moved or copied acceptance packages offline with optional `--signing-key-env` HMAC authentication, strict relative-path integrity, and bound replay protocols / frozen observation normalization checks.
+  - Added `wannado-drl handoff` to bind an accepted `PolicyBundle` and its exact weights directly to recorded-observation TorchScript deployment parity.
+
+### Fixed
+- **RL Algorithm Correctness, Offline OPE Support & Numerical Contracts (`algos/`, `core/`, `audit/`, `safety/`)**:
+  - Enforced raw action feasibility contracts, action-mask propagation across MARL (`mappo`, `qmix`, `vdn`) and value-based Q-targets (`dqn`, `double_dqn`, `dueling_dqn`, `c51`), and transition-boundary / singleton-rollout / squashed-density edge cases.
+  - Hardened CVaR utility estimation (`cvar_ppo`), safe primal-dual updates (`ppo_lagrangian`, `sac_lagrangian`), reward normalizer invariance, ARPO/GRPO/GSPO/DiscoRL sequence and meta-RL invariants, offline WDR/FQE statistical support checks, and runtime safety shield / sim-to-real verification gates.
+
 ## [1.2.0] - 2026-11-26
 
 ### Added

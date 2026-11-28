@@ -22,7 +22,7 @@ from wannado.drl.audit.probes import (
     run_marl_probes,
     run_sequence_probes,
 )
-from wannado.drl.core.offline_risk import compute_cvar
+from wannado.drl.core.offline_risk import _split_dataset_episodes, compute_cvar
 from wannado.drl.core.types import EpisodeEvalStats
 from wannado.drl.core.wrappers import (
     MultiAgentEnvAdapter,
@@ -30,6 +30,7 @@ from wannado.drl.core.wrappers import (
     SequenceTaskEnv,
     VectorizedEnvAdapter,
     ensure_gym_env,
+    sample_box_action,
 )
 from wannado.drl.mdp.baselines import evaluate_heuristic_baseline, evaluate_random_baseline
 
@@ -166,31 +167,9 @@ def preflight_env(
                 f"Offline observations reach |obs|={obs_abs_max:.1f}; keep `normalize_obs=True` (computed strictly on logged obs)."
             )
 
-        term_idx = np.flatnonzero(probe_target.terminateds > 0.5)
-        ep_ids_raw = probe_target.extra.get("episode_ids")
-        off_ep_rets: list[float] = []
-        off_ep_lens: list[int] = []
-        if ep_ids_raw is not None and len(ep_ids_raw) == n:
-            start = 0
-            for i in range(1, n):
-                if ep_ids_raw[i] != ep_ids_raw[i - 1]:
-                    off_ep_rets.append(float(np.sum(probe_target.rewards[start:i])))
-                    off_ep_lens.append(i - start)
-                    start = i
-            off_ep_rets.append(float(np.sum(probe_target.rewards[start:n])))
-            off_ep_lens.append(n - start)
-        elif term_idx.size > 0:
-            start = 0
-            for end_i in term_idx:
-                off_ep_rets.append(float(np.sum(probe_target.rewards[start : int(end_i) + 1])))
-                off_ep_lens.append(int(end_i) + 1 - start)
-                start = int(end_i) + 1
-            if start < n:
-                off_ep_rets.append(float(np.sum(probe_target.rewards[start:n])))
-                off_ep_lens.append(n - start)
-        else:
-            off_ep_rets.append(float(np.sum(probe_target.rewards)))
-            off_ep_lens.append(n)
+        episodes = _split_dataset_episodes(probe_target)
+        off_ep_rets = [float(np.sum(probe_target.rewards[idx])) for idx in episodes]
+        off_ep_lens = [int(idx.size) for idx in episodes]
 
         beh_stats = EpisodeEvalStats(
             returns=off_ep_rets,
@@ -298,7 +277,7 @@ def preflight_env(
         adapter = probe_target if isinstance(probe_target, MultiAgentEnvAdapter) else MultiAgentEnvAdapter(probe_target)
         rng = np.random.default_rng(seed)
 
-        def _sample_marl_actions(cur_info: dict[str, Any] | None = None) -> dict[str, Any]:
+        def _sample_marl_actions(cur_info: dict[str, Any]) -> dict[str, Any] | None:
             amasks = (cur_info or {}).get("action_masks")
             out_a: dict[str, Any] = {}
             for a in adapter.agents:
@@ -306,15 +285,14 @@ def preflight_env(
                     m_a = amasks.get(a) if isinstance(amasks, dict) else None
                     if m_a is not None:
                         valid = np.flatnonzero(np.asarray(m_a, dtype=np.bool_))
-                        out_a[a] = int(rng.choice(valid)) if valid.size > 0 else 0
+                        if not valid.size:
+                            errors.append(f"action_mask has no legal action for agent {a}.")
+                            return None
+                        out_a[a] = int(rng.choice(valid))
                     else:
                         out_a[a] = int(rng.integers(0, adapter.action_dim))
                 else:
-                    out_a[a] = rng.uniform(
-                        adapter.action_low if adapter.action_low is not None else -1.0,
-                        adapter.action_high if adapter.action_high is not None else 1.0,
-                        size=adapter.action_dim,
-                    ).astype(np.float32)
+                    out_a[a] = sample_box_action(rng, adapter.action_dim, adapter.action_low, adapter.action_high)
             return out_a
 
         t0 = time.perf_counter()
@@ -324,7 +302,10 @@ def preflight_env(
         ep_lens: list[int] = []
         cur_ret, cur_len = 0.0, 0
         for _ in range(probe_steps):
-            _obs_d, rew_dict, terms, truncs, _, marl_info = adapter.step(_sample_marl_actions(marl_info))
+            actions = _sample_marl_actions(marl_info)
+            if actions is None:
+                break
+            _obs_d, rew_dict, terms, truncs, _, marl_info = adapter.step(actions)
             step_r = float(np.mean(list(rew_dict.values())))
             rew_vals.append(step_r)
             cur_ret += step_r
@@ -338,10 +319,15 @@ def preflight_env(
 
         # Ensure full random baseline episodes across MARL tasks
         for ep_i in range(max(0, baseline_episodes - len(ep_rets))):
+            if errors:
+                break
             _obs_d, _, marl_info = adapter.reset(seed=seed + 500 + ep_i)
             r_sum, l_sum = 0.0, 0
             for _ in range(500):
-                _, rew_dict, terms, truncs, _, marl_info = adapter.step(_sample_marl_actions(marl_info))
+                actions = _sample_marl_actions(marl_info)
+                if actions is None:
+                    break
+                _, rew_dict, terms, truncs, _, marl_info = adapter.step(actions)
                 r_sum += float(np.mean(list(rew_dict.values())))
                 l_sum += 1
                 if any(terms.values()) or any(truncs.values()):
@@ -356,7 +342,7 @@ def preflight_env(
             std_return=float(np.std(ep_rets)) if ep_rets else 0.0,
             mean_length=float(np.mean(ep_lens)) if ep_lens else float(probe_steps),
         )
-        marl_probe = run_marl_probes(adapter, horizon_steps=max(48, probe_steps), seed=seed) if run_probes else None
+        marl_probe = run_marl_probes(adapter, horizon_steps=max(48, probe_steps), seed=seed) if run_probes and not errors else None
         if marl_probe is not None:
             warnings.extend(marl_probe.warnings)
             errors.extend(marl_probe.errors)
@@ -372,7 +358,7 @@ def preflight_env(
             warnings=warnings,
             errors=errors,
             recommendations=recommendations,
-            random_baseline=rand_stats,
+            random_baseline=None if errors else rand_stats,
             summary={
                 "num_agents": adapter.num_agents,
                 "state_dim": adapter.state_dim,
@@ -407,7 +393,6 @@ def preflight_env(
 
     # 2. Timed random rollout probing numerical health, action masks, rewards, and terminated/truncated
     rng = np.random.default_rng(seed)
-    obs, info = env.reset(seed=seed)
     rews: list[float] = []
     probe_obs: list[np.ndarray] = []
     probe_next_obs: list[np.ndarray] = []
@@ -438,12 +423,18 @@ def preflight_env(
                     smb = np.asarray(sm, dtype=np.bool_).reshape(-1)
                     probe_masks_struct.append(smb)
                     sval = np.flatnonzero(smb)
-                    sa: Any = int(rng.choice(sval)) if sval.size > 0 else 0
+                    if not sval.size:
+                        errors.append("Structured observation action_mask has no legal action.")
+                        break
+                    sa: Any = int(rng.choice(sval))
                 else:
                     sa = int(rng.integers(0, probe_struct_env.action_dim))
                 sa_v = np.array([float(sa)], dtype=np.float64)
             else:
-                sa = probe_struct_env.action_space.sample()
+                if probe_struct_env.action_nvec is not None:
+                    sa = np.array([rng.integers(k) for k in probe_struct_env.action_nvec])
+                else:
+                    sa = sample_box_action(rng, probe_struct_env.action_dim, probe_struct_env.action_low, probe_struct_env.action_high)
                 sa_v = np.asarray(sa, dtype=np.float64).reshape(-1)
             snxt, srew, sterm, strunc, snxt_info = probe_struct_env.step(sa)
             s_cur_f = _flatten_for_probe(s_obs_cur)[0]
@@ -459,6 +450,7 @@ def preflight_env(
                 s_obs_cur, s_info_cur = probe_struct_env.reset(seed=int(rng.integers(0, 100_000)))
             else:
                 s_obs_cur, s_info_cur = snxt, snxt_info
+    obs, info = env.reset(seed=seed)
     obs_abs_max = float(np.max(np.abs(obs))) if obs.size else 0.0
     ep_steps = 0
     ep_lengths: list[int] = []
@@ -488,11 +480,7 @@ def preflight_env(
             act = np.asarray([int(rng.integers(0, k)) for k in env.action_nvec], dtype=np.int64)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
         else:
-            low_raw = env.action_low if env.action_low is not None else np.full(env.action_dim, -1.0, dtype=np.float32)
-            high_raw = env.action_high if env.action_high is not None else np.full(env.action_dim, 1.0, dtype=np.float32)
-            low = np.where(np.isfinite(low_raw), low_raw, -1.0)
-            high = np.where(np.isfinite(high_raw), high_raw, 1.0)
-            act = rng.uniform(low, high).astype(np.float32)
+            act = sample_box_action(rng, env.action_dim, env.action_low, env.action_high)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
 
         prev_obs = obs

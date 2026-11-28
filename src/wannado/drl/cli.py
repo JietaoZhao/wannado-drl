@@ -12,6 +12,7 @@ from typing import Any
 from wannado.drl.agent_kit import install_agent_kit
 from wannado.drl.audit import preflight_env
 from wannado.drl.catalog.build_catalog import build_registry_json, query_catalog
+from wannado.drl.cli_acceptance import add_acceptance_commands, run_acceptance_command
 from wannado.drl.copilot import (
     build_arsenal_showcase,
     build_interactive_brief,
@@ -65,10 +66,33 @@ def verify_interface_gate(
     max_iqm_drop_ratio: float = 0.05,
 ) -> tuple[bool, dict[str, Any]]:
     """Run Stage 1 Preflight+Probes -> Training/External Eval -> Stage 3 Audit -> Stage 4 Gate + Dossier."""
+    if sim2real and external_policy_path is None:
+        raise ValueError("Sim-to-Real verification requires an external policy.")
     iface = _load_interface_from_path(interface_path)
     pf = preflight_env(iface.env_or_factory, heuristic_fn=iface.heuristic_fn)
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+
+    def save_evidence(v: dict[str, Any]) -> None:
+        if sarif:
+            v["sarif_path"] = str(out_root / "drl_audit.sarif.json")
+        if emit_dossier:
+            v["dossier_path"] = str(out_root / "drl_conformity_dossier.json")
+        (out_root / "verification_verdict.json").write_text(
+            json.dumps(v, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        if sarif:
+            export_drl_sarif(v, v["sarif_path"])
+        if emit_dossier:
+            build_drl_dossier(out_root, verdict=v, sim2real_report=v.get("sim2real"),
+                              baseline_comparison=v.get("baseline_comparison"), signing_key=signing_key)
+
+    def cost_metric(runs: list[dict[str, Any]]) -> dict[str, Any]:
+        costs = [(run.get("eval_stats") or {}).get("mean_cost") for run in runs]
+        measured = [float(cost) for cost in costs if cost is not None]
+        if not measured:
+            return {}
+        return {"mean_episode_cost": sum(measured) / len(measured) if len(measured) == len(costs) else None}
 
     if not pf.ok:
         verdict: dict[str, Any] = {
@@ -79,14 +103,7 @@ def verify_interface_gate(
             "preflight": pf.to_dict(),
             "failed_algos": {},
         }
-        (out_root / "verification_verdict.json").write_text(
-            json.dumps(verdict, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        if sarif:
-            export_drl_sarif(verdict, out_root / "drl_audit.sarif.json")
-        if emit_dossier:
-            build_drl_dossier(out_root, verdict=verdict, signing_key=signing_key)
+        save_evidence(verdict)
         return False, verdict
 
     algo_configs: dict[str, Any] = {}
@@ -150,6 +167,7 @@ def verify_interface_gate(
         "algorithms": {
             s.algo_id: {
                 "seed_stats": s.seed_stats,
+                **cost_metric(s.seed_runs),
                 "audit_passed": (s.audit.passed if s.audit is not None else True),
                 "red_flags": (list(s.audit.red_flags) if s.audit is not None else []),
             }
@@ -171,22 +189,7 @@ def verify_interface_gate(
             if verdict["stage_failed"] is None:
                 verdict["stage_failed"] = "baseline_regression_gate"
 
-    (out_root / "verification_verdict.json").write_text(
-        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    if sarif:
-        sarif_path = export_drl_sarif(verdict, out_root / "drl_audit.sarif.json")
-        verdict["sarif_path"] = str(sarif_path)
-    if emit_dossier:
-        _, dossier_path = build_drl_dossier(
-            out_root,
-            verdict=verdict,
-            sim2real_report=sim2real_dict,
-            baseline_comparison=baseline_cmp,
-            signing_key=signing_key,
-        )
-        verdict["dossier_path"] = str(dossier_path)
+    save_evidence(verdict)
     return passed, verdict
 
 
@@ -289,13 +292,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ars = sub.add_parser("arsenal", help="Display versioned wannado-drl RL arsenal (Classics -> 2025 Frontier SOTA).")
     p_ars.add_argument("--json", action="store_true", dest="as_json")
 
+    add_acceptance_commands(sub)
+
     # 12. verify (machine-verifiable AI gate)
     p_ver = sub.add_parser(
         "verify",
         help="Run hard end-to-end verification gate (Preflight + Leakage Probes -> Train/External Policy -> Rigor Audit -> Report).",
     )
     p_ver.add_argument("--interface", default="./drl_lab/interface.py", dest="interface_path")
-    p_ver.add_argument("--algos", nargs="*", default=["ppo"])
+    p_ver.add_argument("--algos", nargs="*", help="Training controls to run. Defaults to PPO only when no external policy is supplied.")
     p_ver.add_argument("--policy", default=None, dest="external_policy_path", help="Optional .pt/.pth PolicyBundle or SB3 .zip model to audit.")
     p_ver.add_argument("--sb3-algo", default=None, help="Optional SB3 class hint (PPO/SAC/TD3/DQN/A2C) for .zip archives.")
     p_ver.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
@@ -325,6 +330,9 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command in {"accept", "review", "handoff"}:
+        return run_acceptance_command(args)
 
     if args.command == "inspect":
         scan = scan_project(args.project_dir)
@@ -479,9 +487,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if pf.ok else 1
 
     if args.command == "verify":
+        if args.sim2real and args.external_policy_path is None:
+            parser.error("--sim2real requires --policy.")
         passed, verdict = verify_interface_gate(
             args.interface_path,
-            algos=args.algos,
+            algos=args.algos if args.algos is not None else (() if args.external_policy_path else ("ppo",)),
             external_policy_path=args.external_policy_path,
             sb3_algo=args.sb3_algo,
             seeds=args.seeds,

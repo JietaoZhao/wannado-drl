@@ -27,10 +27,10 @@ from torch import nn
 from torch.distributions import Categorical, Normal
 
 from wannado.drl.core.checkpoint import MARLPolicyBundle
-from wannado.drl.core.networks import build_mlp
+from wannado.drl.core.networks import _compute_affine_action_bounds, build_mlp, mask_action_scores
 from wannado.drl.core.provenance import resolve_run_optimizations
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import compute_gae, resolve_device, set_global_seed
+from wannado.drl.core.utils import compute_gae, normalize_advantages, resolve_device, set_global_seed
 from wannado.drl.core.wrappers import MultiAgentEnvAdapter, RunningMeanStd
 from wannado.drl.mdp.baselines import evaluate_marl_episodes
 
@@ -159,17 +159,8 @@ def train_mappo(
     val_rms = RunningMeanStd(()) if cfg.normalize_value else None
 
     actor_logstd = nn.Parameter(torch.zeros(1, env.action_dim, device=dev)) if not env.is_discrete else None
-    scale_np = np.ones((env.action_dim,), dtype=np.float32)
-    bias_np = np.zeros((env.action_dim,), dtype=np.float32)
-    if not env.is_discrete and env.action_low is not None and env.action_high is not None:
-        lo = np.asarray(env.action_low, dtype=np.float32).reshape(-1)
-        hi = np.asarray(env.action_high, dtype=np.float32).reshape(-1)
-        if lo.shape == (env.action_dim,) and hi.shape == (env.action_dim,):
-            finite = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
-            scale_np = np.where(finite, 0.5 * (hi - lo), 1.0).astype(np.float32)
-            bias_np = np.where(finite, 0.5 * (hi + lo), 0.0).astype(np.float32)
-    act_scale = torch.as_tensor(scale_np, device=dev, dtype=torch.float32)
-    act_bias = torch.as_tensor(bias_np, device=dev, dtype=torch.float32)
+    scale, bias = _compute_affine_action_bounds(env.action_dim, env.action_low, env.action_high)
+    act_scale, act_bias = scale.to(dev), bias.to(dev)
     params = list(actor_holder.parameters()) + list(critic.parameters()) + ([actor_logstd] if actor_logstd is not None else [])
     opt = torch.optim.Adam(params, lr=cfg.lr, eps=1e-5)
 
@@ -219,7 +210,7 @@ def train_mappo(
                 if env.is_discrete:
                     if mask_arr is not None:
                         m_t = torch.as_tensor(mask_arr, device=dev, dtype=torch.bool)
-                        logits_or_mean = logits_or_mean.masked_fill(~m_t, -1e9)
+                        logits_or_mean = mask_action_scores(logits_or_mean, m_t)
                     dist: Any = Categorical(logits=logits_or_mean)
                     act_t = dist.sample()
                     lp_t = dist.log_prob(act_t)
@@ -272,7 +263,7 @@ def train_mappo(
                 obs_dict, g_state, info = next_dict, next_state, next_info
 
         n = len(b_rews)
-        if n < 2:
+        if n == 0:
             break
         with torch.no_grad():
             next_v = _denorm_value(float(critic(torch.as_tensor(g_state, device=dev, dtype=torch.float32).unsqueeze(0)).item()))
@@ -311,12 +302,10 @@ def train_mappo(
             rng.shuffle(indices)
             for start in range(0, n, mb_sz):
                 mb = indices[start : start + mb_sz]
-                if len(mb) < 2:
-                    continue
                 out = _eval_actor_batch(t_loc[mb])
                 if env.is_discrete:
                     if t_mask is not None:
-                        out = out.masked_fill(~t_mask[mb].view(-1, env.action_dim), -1e9)
+                        out = mask_action_scores(out, t_mask[mb].view(-1, env.action_dim))
                     dist_n: Any = Categorical(logits=out)
                     new_lp = dist_n.log_prob(t_act[mb].view(-1)).view(len(mb), env.num_agents)
                     entropy = dist_n.entropy().mean()
@@ -329,7 +318,7 @@ def train_mappo(
 
                 # [AI-Prompt Hook]: Centralized critic V(s_global) evaluates ValueNorm-stabilized team advantage.
                 ratio = (new_lp - t_old_lp[mb]).exp()
-                mb_adv = ((t_adv[mb] - t_adv[mb].mean()) / (t_adv[mb].std() + 1e-8)).unsqueeze(1)
+                mb_adv = normalize_advantages(t_adv[mb]).unsqueeze(1)
                 pg_loss = torch.max(-mb_adv * ratio, -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)).mean()
                 v_pred = critic(t_gs[mb]).squeeze(-1)
                 v_loss = 0.5 * F.mse_loss(v_pred, t_ret[mb])
@@ -352,6 +341,7 @@ def train_mappo(
         models={"actor" if cfg.share_parameters else "actors": actor_holder},
         action_low=env.action_low,
         action_high=env.action_high,
+        actor_logstd=actor_logstd.detach().cpu().numpy() if actor_logstd is not None else None,
         config=asdict(cfg),
         device=dev,
     )

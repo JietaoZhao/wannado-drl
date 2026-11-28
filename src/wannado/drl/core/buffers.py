@@ -243,15 +243,13 @@ class RolloutBuffer:
         """Yield shuffled minibatch tensors without converting whole uint8 image buffers prematurely."""
         obs_t, act_t, lp_t, adv_t, ret_t, mask_t, _ = self.flatten_batch(device)
         total = int(lp_t.shape[0])
-        if total < 2:
+        if total == 0:
             return
         mb_size = min(int(batch_size), total)
         indices = np.arange(total)
         rng.shuffle(indices)
         for start in range(0, total, mb_size):
             idx = indices[start : start + mb_size]
-            if len(idx) < 2:
-                continue
             idx_t = torch.as_tensor(idx, device=device, dtype=torch.long)
             yield (
                 slice_obs(obs_t, idx_t),
@@ -349,6 +347,8 @@ class ReplayBuffer:
             if next_action_masks is not None and self.next_action_masks is not None
             else None
         )
+        if self.costs is not None and cost_arr is None:
+            cost_arr = np.zeros_like(rew_arr)
         if valid_mask is not None:
             vmask = np.asarray(valid_mask, dtype=np.bool_).reshape(-1)
             if not np.any(vmask):

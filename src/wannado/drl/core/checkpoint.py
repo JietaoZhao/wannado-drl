@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import pickle
 import random
 from collections.abc import Mapping
 from pathlib import Path
@@ -26,7 +27,9 @@ from wannado.drl.core.networks import (
     QNetwork,
     RecurrentActorCriticGRU,
     SquashedGaussianActor,
+    _compute_affine_action_bounds,
     build_mlp,
+    mask_action_scores,
 )
 from wannado.drl.core.obs_spec import ObsSpec, format_obs_single, obs_to_tensor
 from wannado.drl.core.seq_lm import SequencePolicyBundle, _sanitize_for_weights_only
@@ -46,6 +49,40 @@ _POLICY_NET_CLASSES: dict[str, type[nn.Module]] = {
     "DiscretePolicyNet": DiscretePolicyNet,
     "ContinuousGaussianActor": ContinuousGaussianActor,
 }
+
+
+def _checkpoint_arrays(value: Any, *, restore: bool = False) -> Any:
+    """Round-trip NumPy state using CPU byte tensors accepted by restricted torch.load."""
+    magic = "wannado_drl_numpy_array_v1"
+    if isinstance(value, np.ndarray):
+        if value.dtype.hasobject:
+            raise TypeError("Object arrays are unsupported in training checkpoints.")
+        raw = np.ascontiguousarray(value).reshape(-1).view(np.uint8)
+        return (magic, np.lib.format.dtype_to_descr(value.dtype), tuple(value.shape), torch.from_numpy(raw))
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        result = value.copy()
+        result.update({k: _checkpoint_arrays(v, restore=restore) for k, v in value.items()})
+        return result
+    if isinstance(value, tuple):
+        if restore and len(value) == 4 and isinstance(value[0], str) and value[0] == magic and isinstance(value[3], torch.Tensor):
+            dtype = np.lib.format.descr_to_dtype(value[1])
+            return value[3].cpu().numpy().view(dtype).reshape(value[2])
+        return tuple(_checkpoint_arrays(v, restore=restore) for v in value)
+    if isinstance(value, list):
+        return [_checkpoint_arrays(v, restore=restore) for v in value]
+    return value
+
+
+def _load_checkpoint_data(path: Path, *, allow_legacy_pickle: bool) -> Any:
+    try:
+        data = torch.load(path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:
+        if not allow_legacy_pickle:
+            raise
+        return torch.load(path, map_location="cpu", weights_only=False)
+    return _checkpoint_arrays(data, restore=True)
 
 
 def _atomic_torch_save(payload: Any, target_path: Path) -> Path:
@@ -169,6 +206,13 @@ class PolicyBundle:
     def __call__(self, obs_in: Any, info_in: dict[str, Any] | None = None) -> Any:
         return self.predict(obs_in, info_in=info_in, deterministic=True)
 
+    def _bounded_action(self, action: torch.Tensor) -> np.ndarray:
+        values = action.cpu().numpy()
+        lo, hi = self.action_meta.get("action_low"), self.action_meta.get("action_high")
+        if lo is None or hi is None:
+            return values
+        return np.clip(values, np.asarray(lo, dtype=values.dtype), np.asarray(hi, dtype=values.dtype))
+
     def predict_batch(
         self,
         obs_batch: Any,
@@ -189,7 +233,7 @@ class PolicyBundle:
                     act_t, _, _, _ = self.model.get_action_and_value(obs_t, action_mask=m_t, deterministic=deterministic)  # type: ignore[operator]
                     return act_t.cpu().numpy()
                 act_t, _, _, _ = self.model.get_action_and_value(obs_t, deterministic=deterministic)  # type: ignore[operator]
-                return act_t.cpu().numpy()
+                return self._bounded_action(act_t)
 
             if self.policy_kind in ("q_network", "c51_q", "discrete_policy"):
                 q_vals = (
@@ -201,7 +245,7 @@ class PolicyBundle:
                     m = torch.as_tensor(action_masks, device=self.device, dtype=torch.bool).view_as(q_vals)
                     has_v = m.any(dim=1, keepdim=True)
                     safe_m = torch.where(has_v, m, torch.ones_like(m))
-                    q_vals = q_vals.masked_fill(~safe_m, -1e9)
+                    q_vals = q_vals.masked_fill(~safe_m, float("-inf"))
                 if not deterministic:
                     return torch.distributions.Categorical(logits=q_vals).sample().cpu().numpy()
                 return torch.argmax(q_vals, dim=-1).cpu().numpy()
@@ -248,7 +292,7 @@ class PolicyBundle:
                     act_t, _, _, _ = self.model.get_action_and_value(obs_t, action_mask=m_t, deterministic=deterministic)  # type: ignore[operator]
                     return int(act_t.item()) if is_discrete else act_t.squeeze(0).cpu().numpy()
                 act_t, _, _, _ = self.model.get_action_and_value(obs_t, deterministic=deterministic)  # type: ignore[operator]
-                return act_t.squeeze(0).cpu().numpy()
+                return self._bounded_action(act_t.squeeze(0))
 
             if self.policy_kind == "gru_actor_critic":
                 gru_net: RecurrentActorCriticGRU = self.model  # type: ignore[assignment]
@@ -269,7 +313,7 @@ class PolicyBundle:
                 if mask_in is not None:
                     m = torch.as_tensor(mask_in, device=self.device, dtype=torch.bool).view_as(q_vals)
                     if bool(m.any()):
-                        q_vals = q_vals.masked_fill(~m, -1e9)
+                        q_vals = q_vals.masked_fill(~m, float("-inf"))
                 if not deterministic:
                     return int(torch.distributions.Categorical(logits=q_vals).sample().item())
                 return int(torch.argmax(q_vals).item())
@@ -373,6 +417,7 @@ class MARLPolicyBundle:
         models: dict[str, nn.Module] | nn.Module,
         action_low: np.ndarray | None = None,
         action_high: np.ndarray | None = None,
+        actor_logstd: np.ndarray | None = None,
         config: dict[str, Any] | None = None,
         device: torch.device | str = "cpu",
     ) -> None:
@@ -390,6 +435,7 @@ class MARLPolicyBundle:
             self.models = {k: m.to(self.device) for k, m in models.items()}
         self.action_low = np.asarray(action_low, dtype=np.float32).reshape(-1) if action_low is not None else None
         self.action_high = np.asarray(action_high, dtype=np.float32).reshape(-1) if action_high is not None else None
+        self.actor_logstd = np.asarray(actor_logstd, dtype=np.float32).reshape(self.action_dim) if actor_logstd is not None else None
         self.config = dict(config or {})
 
     def _pad_and_stack(self, obs_dict: dict[str, np.ndarray], *, with_agent_id: bool) -> np.ndarray:
@@ -430,16 +476,21 @@ class MARLPolicyBundle:
             if self.is_discrete:
                 if isinstance(amasks, dict):
                     m_np = np.stack([np.asarray(amasks.get(a, np.ones(self.action_dim, dtype=np.bool_)), dtype=np.bool_) for a in self.agents], axis=0)
-                    out = out.masked_fill(~torch.as_tensor(m_np, device=self.device, dtype=torch.bool), -1e9)
+                    out = mask_action_scores(out, torch.as_tensor(m_np, device=self.device, dtype=torch.bool))
                 acts = out.argmax(dim=-1) if deterministic else torch.distributions.Categorical(logits=out).sample()
                 acts_np = acts.cpu().numpy()
                 return {a: int(acts_np[i]) for i, a in enumerate(self.agents)}
+            scale, bias = _compute_affine_action_bounds(self.action_dim, self.action_low, self.action_high)
+            scale, bias = scale.to(self.device), bias.to(self.device)
+            actions = bias + scale * out
+            if not deterministic:
+                if self.actor_logstd is None:
+                    raise ValueError("Continuous MAPPO stochastic sampling requires a bundle with trained actor_logstd.")
+                logstd = torch.as_tensor(self.actor_logstd, device=self.device)
+                actions = actions + torch.randn_like(actions) * scale * logstd.clamp(-5.0, 2.0).exp()
+            cont = actions.cpu().numpy()
             if self.action_low is not None and self.action_high is not None:
-                scale = 0.5 * (self.action_high - self.action_low)
-                bias = 0.5 * (self.action_high + self.action_low)
-                cont = np.clip(bias + scale * out.cpu().numpy(), self.action_low, self.action_high)
-            else:
-                cont = out.cpu().numpy()
+                cont = np.clip(cont, self.action_low, self.action_high)
             return {a: cont[i].astype(np.float32) for i, a in enumerate(self.agents)}
 
         if self.algo_id in ("qmix", "vdn"):
@@ -449,7 +500,7 @@ class MARLPolicyBundle:
                 q_vals = q_net(torch.as_tensor(arr, device=self.device, dtype=torch.float32))
                 if isinstance(amasks, dict):
                     m_np = np.stack([np.asarray(amasks.get(a, np.ones(self.action_dim, dtype=np.bool_)), dtype=np.bool_) for a in self.agents], axis=0)
-                    q_vals = q_vals.masked_fill(~torch.as_tensor(m_np, device=self.device, dtype=torch.bool), -1e9)
+                    q_vals = mask_action_scores(q_vals, torch.as_tensor(m_np, device=self.device, dtype=torch.bool))
                 acts_np = q_vals.argmax(dim=1).cpu().numpy()
             return {a: int(acts_np[i]) for i, a in enumerate(self.agents)}
 
@@ -477,6 +528,7 @@ class MARLPolicyBundle:
                 "is_discrete": self.is_discrete,
                 "hidden_dims": list(self.hidden_dims),
                 "share_parameters": self.share_parameters,
+                "actor_logstd": self.actor_logstd.tolist() if self.actor_logstd is not None else None,
                 "action_low": self.action_low.tolist() if self.action_low is not None else None,
                 "action_high": self.action_high.tolist() if self.action_high is not None else None,
                 "models_state_dict": {k: m.state_dict() for k, m in self.models.items()},
@@ -543,6 +595,7 @@ class MARLPolicyBundle:
             models=models,
             action_low=a_low,
             action_high=a_high,
+            actor_logstd=payload.get("actor_logstd"),
             config=payload.get("config"),
             device=dev,
         )
@@ -552,17 +605,11 @@ def load_policy(
     path: str | Path,
     *,
     device: str | torch.device = "auto",
-    allow_legacy_pickle: bool = True,
+    allow_legacy_pickle: bool = False,
 ) -> PolicyBundle | MARLPolicyBundle | SequencePolicyBundle:
-    """Load any saved bundle/checkpoint with ``weights_only=True`` first, dispatching by format."""
+    """Load bundles/checkpoints with restricted unpickling. Opt in only for trusted historical files."""
     dev = resolve_device(device)
-    in_path = Path(path)
-    try:
-        payload = torch.load(in_path, map_location=dev, weights_only=True)
-    except Exception:
-        if not allow_legacy_pickle:
-            raise
-        payload = torch.load(in_path, map_location=dev, weights_only=False)
+    payload = _load_checkpoint_data(Path(path), allow_legacy_pickle=allow_legacy_pickle)
 
     fmt = str(payload.get("format", ""))
     if fmt == "wannado_drl_marl_bundle_v1":
@@ -682,11 +729,19 @@ class CheckpointManager:
             "obs_rms_state": obs_rms.state_dict() if obs_rms is not None else None,
             "ret_rms_state": ret_rms.state_dict() if ret_rms is not None else None,
             "rng_state": rng_state,
+            # Keep replay attached to the exact model/optimizer snapshot, even when
+            # a different checkpoint is saved later in the same directory.
+            "replay_buffer": (
+                replay_buffer.state_dict()
+                if save_replay_buffer and replay_buffer is not None and hasattr(replay_buffer, "state_dict")
+                else None
+            ),
             "best_eval_mean": float(self.best_eval_mean),
             "eval_history": list(self.eval_history),
             "extra_state": dict(extra_state or {}),
         }
 
+        payload = _checkpoint_arrays(payload)
         if tag == "best":
             target = self.root / "best_model.pt"
             _atomic_torch_save(payload, target)
@@ -705,8 +760,12 @@ class CheckpointManager:
         last_path = self.root / "last_checkpoint.pt"
         _atomic_torch_save(payload, last_path)
         self.last_checkpoint_path = last_path
-        if save_replay_buffer and replay_buffer is not None and hasattr(replay_buffer, "state_dict"):
-            _atomic_torch_save(replay_buffer.state_dict(), self.root / "last_replay_buffer.pt")
+        sidecar = self.root / "last_replay_buffer.pt"
+        if payload["replay_buffer"] is not None:
+            # Preserve the historical standalone replay sidecar format for older clients.
+            _atomic_torch_save(_checkpoint_arrays(payload["replay_buffer"], restore=True), sidecar)
+        else:
+            sidecar.unlink(missing_ok=True)
         return last_path
 
     def load_checkpoint(
@@ -720,9 +779,11 @@ class CheckpointManager:
         rng: np.random.Generator | None = None,
         replay_buffer: Any | None = None,
         device: torch.device | str = "cpu",
+        allow_legacy_pickle: bool = False,
     ) -> dict[str, Any]:
+        """Restore model/optimizer state to their devices. Legacy pickle requires a trusted file."""
         ckpt_path = Path(path).resolve()
-        payload = torch.load(ckpt_path, map_location=torch.device(device), weights_only=False)
+        payload = _load_checkpoint_data(ckpt_path, allow_legacy_pickle=allow_legacy_pickle)
         for k, obj in models.items():
             if k in payload["models"]:
                 if isinstance(obj, nn.Module):
@@ -751,9 +812,12 @@ class CheckpointManager:
             torch.cuda.set_rng_state_all(rng_state["torch_cuda"])
 
         replay_sidecar = ckpt_path.with_name("last_replay_buffer.pt")
-        if replay_buffer is not None and replay_sidecar.exists() and hasattr(replay_buffer, "load_state_dict"):
-            rep_state = torch.load(replay_sidecar, map_location="cpu", weights_only=False)
-            replay_buffer.load_state_dict(rep_state)
+        if replay_buffer is not None and hasattr(replay_buffer, "load_state_dict"):
+            rep_state = payload.get("replay_buffer")
+            if "replay_buffer" not in payload and ckpt_path.name == "last_checkpoint.pt" and replay_sidecar.exists():
+                rep_state = _load_checkpoint_data(replay_sidecar, allow_legacy_pickle=allow_legacy_pickle)
+            if rep_state is not None:
+                replay_buffer.load_state_dict(rep_state)
 
         self.best_eval_mean = float(payload.get("best_eval_mean", float("-inf")))
         self.eval_history = list(payload.get("eval_history", []))

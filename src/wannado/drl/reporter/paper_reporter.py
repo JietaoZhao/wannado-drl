@@ -29,6 +29,7 @@ from wannado.drl.core.types import EpisodeEvalStats, TrainResult
 from wannado.drl.core.utils import (
     aggregate_seed_stats,
     compute_performance_profile,
+    offline_eval_score,
     probability_of_improvement,
 )
 from wannado.drl.core.wrappers import OfflineTransitionDataset
@@ -153,22 +154,14 @@ def _write_fallback_svg(report: DRLReport, svg_path: Path) -> Path:
 
 def _extract_seed_eval_scores(summary: AlgoExperimentSummary) -> list[float]:
     """Extract per-seed scalar evaluation scores cleanly for bootstrap/rliable comparisons."""
-    scores: list[float] = []
-    for run in summary.seed_runs:
+    by_seed: dict[int, list[float]] = {}
+    for i, run in enumerate(summary.seed_runs):
         es = run.get("eval_stats")
-        if isinstance(es, dict) and "mean_return" in es:
-            scores.append(float(es["mean_return"]))
-            continue
-        diag = run.get("train_diagnostics") or {}
-        if "ope_fqe_value" in diag:
-            scores.append(float(diag["ope_fqe_value"]))
-            continue
-        lc = run.get("learning_curve") or []
-        if lc and "episode_return" in lc[-1]:
-            scores.append(float(lc[-1]["episode_return"]))
-    if not scores:
-        scores = [float(summary.seed_stats.get("mean", 0.0))]
-    return scores
+        score = (float(es["mean_return"]) if isinstance(es, dict) and "mean_return" in es
+                 else offline_eval_score(run.get("train_diagnostics") or {}))
+        if score is not None:
+            by_seed.setdefault(int(run.get("seed", i)), []).append(score)
+    return [float(np.mean(scores)) for scores in by_seed.values()]
 
 
 def _generate_overview_figure(report: DRLReport, out_dir: Path) -> Path:
@@ -678,6 +671,8 @@ def evaluate_drl_suite(
     device: str = "auto",
 ) -> DRLReport:
     """Run Stage 1 Preflight -> Multi-Seed Training / External Eval -> Stage 3 Audit -> Stage 4 Report."""
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("Each evaluation seed must be distinct.")
     cards_by_id = {c["id"]: c for c in load_catalog()}
     pf = preflight_report if preflight_report is not None else (preflight_env(env_or_factory, heuristic_fn=heuristic_fn) if run_preflight else None)
     rand_base = pf.random_baseline if pf is not None else None
@@ -724,15 +719,12 @@ def evaluate_drl_suite(
                     eval_vals.append(float(ope["primary_ope_value"]))
         else:
             eval_vals = [
-                r.eval_stats.mean_return
-                if r.eval_stats is not None
-                else (
-                    float(r.learning_curve[-1]["episode_return"])
-                    if r.learning_curve and "episode_return" in r.learning_curve[-1]
-                    else float(r.train_diagnostics.get("ope_fqe_value", r.train_diagnostics.get("ope_wis_return", 0.0)))
-                )
-                for r in seed_runs
+                score for r in seed_runs
+                if (score := (r.eval_stats.mean_return if r.eval_stats is not None
+                              else offline_eval_score(r.train_diagnostics))) is not None
             ]
+        if not eval_vals or len(eval_vals) != len(seed_runs):
+            raise ValueError(f"Each {aid} seed needs a recorded evaluation for the benchmark report.")
         audit = (
             audit_drl_rigor(
                 seed_runs,

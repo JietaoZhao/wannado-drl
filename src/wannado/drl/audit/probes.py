@@ -19,6 +19,7 @@ from wannado.drl.core.wrappers import (
     SequenceTaskEnv,
     VectorizedEnvAdapter,
     ensure_gym_env,
+    sample_box_action,
 )
 
 
@@ -149,7 +150,7 @@ def _build_polynomial_design(x: np.ndarray, *, max_linear_cols: int = 48) -> np.
 
 def _select_active_columns(x: np.ndarray, *, max_cols: int = 48) -> np.ndarray:
     """Filter near-constant columns and cap high-dimensional inputs cleanly."""
-    if x.shape[1] == 0:
+    if x.size == 0:
         return np.zeros((x.shape[0], 0), dtype=np.float64)
     stds = np.std(x, axis=0)
     keep = np.flatnonzero(stds > 1e-8)
@@ -165,8 +166,12 @@ def _spearman_corr(x: np.ndarray, y: np.ndarray) -> float:
     """Pure-NumPy Spearman rank correlation catching nonlinear monotonic lookahead clones."""
     if x.size < 10:
         return 0.0
-    rx = np.argsort(np.argsort(x)).astype(np.float64)
-    ry = np.argsort(np.argsort(y)).astype(np.float64)
+    def midranks(values: np.ndarray) -> np.ndarray:
+        _, inverse, counts = np.unique(values, return_inverse=True, return_counts=True)
+        return (np.cumsum(counts) - (counts + 1) / 2.0)[inverse]
+
+    rx = midranks(x)
+    ry = midranks(y)
     rx = (rx - np.mean(rx)) / max(float(np.std(rx)), 1e-12)
     ry = (ry - np.mean(ry)) / max(float(np.std(ry)), 1e-12)
     return float(np.mean(rx * ry))
@@ -525,7 +530,8 @@ def run_marl_probes(
         for i in range(adapter.obs_dim)
     ]
 
-    obs_list, next_obs_list, act_list, rew_list, done_list = [], [], [], [], []
+    obs_list: list[np.ndarray] = []
+    next_obs_list, act_list, rew_list, done_list = [], [], [], []
     mask_list: list[np.ndarray] = []
     nan_detected = False
 
@@ -547,15 +553,17 @@ def run_marl_probes(
                 acts_d[a] = choice
                 act_vec_parts.append(np.array([float(choice)], dtype=np.float64))
             else:
-                lo = adapter.action_low if adapter.action_low is not None else -1.0
-                hi = adapter.action_high if adapter.action_high is not None else 1.0
-                v = rng.uniform(lo, hi, size=adapter.action_dim).astype(np.float32)
+                v = sample_box_action(rng, adapter.action_dim, adapter.action_low, adapter.action_high)
                 acts_d[a] = v
                 act_vec_parts.append(v.astype(np.float64).reshape(-1))
         m_concat = np.concatenate(mask_parts, axis=0) if (mask_parts and len(mask_parts) == adapter.num_agents) else None
         return acts_d, np.concatenate(act_vec_parts, axis=0), m_concat
 
     for _ in range(max(24, int(horizon_steps))):
+        for agent, mask in (info.get("action_masks") or {}).items():
+            if not np.asarray(mask, dtype=bool).any():
+                return MDPProbeReport(ok=False, mask_deadlock_steps=1, probed_transitions=len(obs_list),
+                                      errors=[f"action_mask has no legal action for agent {agent}."])
         act_d, act_v, mask_v = _pick_actions(info)
         nxt_d, rew_d, term_d, trunc_d, _next_gs, nxt_info = adapter.step(act_d)
         cur_flat = np.concatenate([obs_dict[a] for a in adapter.agents], axis=0).astype(np.float64)
@@ -744,7 +752,10 @@ def run_mdp_probes(
                 m_arr = np.asarray(mask, dtype=np.bool_).reshape(-1)
                 mask_list.append(m_arr)
                 valid = np.flatnonzero(m_arr)
-                act: Any = int(rng.choice(valid)) if valid.size > 0 else 0
+                if valid.size == 0:
+                    return MDPProbeReport(ok=False, mask_deadlock_steps=1, probed_transitions=len(obs_list),
+                                          errors=["action_mask has no legal action."])
+                act: Any = int(rng.choice(valid))
             else:
                 act = int(rng.integers(0, active_env.action_dim))
             act_vec = np.array([float(act)], dtype=np.float64)
@@ -752,11 +763,7 @@ def run_mdp_probes(
             act = np.asarray([int(rng.integers(0, k)) for k in active_env.action_nvec], dtype=np.int64)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
         else:
-            lo = active_env.action_low if active_env.action_low is not None else np.full(active_env.action_dim, -1.0, dtype=np.float32)
-            hi = active_env.action_high if active_env.action_high is not None else np.full(active_env.action_dim, 1.0, dtype=np.float32)
-            lo_s = np.where(np.isfinite(lo), lo, -1.0)
-            hi_s = np.where(np.isfinite(hi), hi, 1.0)
-            act = rng.uniform(lo_s, hi_s).astype(np.float32)
+            act = sample_box_action(rng, active_env.action_dim, active_env.action_low, active_env.action_high)
             act_vec = np.asarray(act, dtype=np.float64).reshape(-1)
 
         nxt, rew, term, trunc, nxt_info = active_env.step(act)

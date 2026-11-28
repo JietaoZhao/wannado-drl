@@ -15,6 +15,7 @@ Original single-file modular implementation for wannado-drl.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -120,7 +121,11 @@ def train_c51(
 ) -> TrainResult:
     """Train Categorical Distributional DQN (C51) on any Discrete-action environment."""
     cfg = config or C51Config()
-    delta_z = (cfg.v_max - cfg.v_min) / max(1, cfg.n_atoms - 1)
+    if cfg.n_atoms < 2:
+        raise ValueError("C51 requires n_atoms >= 2.")
+    if not (math.isfinite(cfg.v_min) and math.isfinite(cfg.v_max) and cfg.v_min < cfg.v_max):
+        raise ValueError("C51 requires finite v_min < v_max.")
+    delta_z = (cfg.v_max - cfg.v_min) / (cfg.n_atoms - 1)
 
     def _build(ctx: OnlineRunContext, dev: torch.device) -> tuple[Any, Any, dict[str, Any]]:
         kw = {
@@ -172,7 +177,7 @@ def train_c51(
             if b_next_mask is not None:
                 valid_row = b_next_mask.any(dim=1, keepdim=True)
                 safe_mask = torch.where(valid_row, b_next_mask, torch.ones_like(b_next_mask))
-                next_q_vals = next_q_vals.masked_fill(~safe_mask, -1e9)
+                next_q_vals = next_q_vals.masked_fill(~safe_mask, -torch.inf)
             next_act = next_q_vals.argmax(dim=1)
             next_probs = target_net.get_probs(b_next)[torch.arange(bsz, device=dev), next_act]
 

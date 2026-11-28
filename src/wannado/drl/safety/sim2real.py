@@ -64,7 +64,9 @@ class Sim2RealWrapper(gym.Wrapper):
 
     def _copy_obs(self, obs: Any) -> Any:
         if isinstance(obs, dict):
-            return {k: np.asarray(v).copy() for k, v in obs.items()}
+            return {k: self._copy_obs(v) for k, v in obs.items()}
+        if isinstance(obs, tuple):
+            return tuple(self._copy_obs(v) for v in obs)
         return np.asarray(obs).copy()
 
     def _disturb_obs(self, obs: Any) -> Any:
@@ -73,15 +75,17 @@ class Sim2RealWrapper(gym.Wrapper):
             return self._copy_obs(self._last_obs)
         out = self._copy_obs(obs)
         if p.obs_noise_std > 0.0:
-            if isinstance(out, dict):
-                for k, v in out.items():
-                    arr = np.asarray(v)
-                    if np.issubdtype(arr.dtype, np.floating):
-                        out[k] = (arr + self._rng.normal(0.0, p.obs_noise_std, size=arr.shape)).astype(arr.dtype)
-            else:
-                arr = np.asarray(out)
-                if np.issubdtype(arr.dtype, np.floating):
-                    out = (arr + self._rng.normal(0.0, p.obs_noise_std, size=arr.shape)).astype(arr.dtype)
+            def add_noise(value: Any, space: gym.Space) -> Any:
+                if isinstance(space, gym.spaces.Dict):
+                    return {k: add_noise(value[k], sub) for k, sub in space.spaces.items()}
+                if isinstance(space, gym.spaces.Tuple):
+                    return tuple(add_noise(v, sub) for v, sub in zip(value, space.spaces))
+                if isinstance(space, gym.spaces.Box) and np.issubdtype(space.dtype, np.floating):
+                    noisy = value + self._rng.normal(0.0, p.obs_noise_std, size=np.shape(value))
+                    return np.clip(noisy, space.low, space.high).astype(space.dtype)
+                return value
+
+            out = add_noise(out, self.observation_space)
         self._last_obs = self._copy_obs(out)
         return out
 
@@ -129,9 +133,7 @@ class Sim2RealWrapper(gym.Wrapper):
             low = getattr(self.env.action_space, "low", None)
             high = getattr(self.env.action_space, "high", None)
             if low is not None and high is not None:
-                fin = np.isfinite(low) & np.isfinite(high)
-                if np.any(fin):
-                    arr = np.where(fin, np.clip(arr, low, high), arr)
+                arr = np.clip(arr, low, high)
             self._prev_applied_action = arr.copy()
             act_exec: Any = arr.astype(np.float32)
         else:
@@ -233,16 +235,18 @@ def evaluate_sim2real_envelope(
     if not suite:
         raise ValueError("perturbations list cannot be empty.")
 
+    if num_episodes < 1 or not np.isfinite(min_retention_ratio) or (cost_limit is not None and not np.isfinite(cost_limit)):
+        raise ValueError("Expected positive episode count and finite envelope thresholds.")
     policy_spec = getattr(policy_fn, "obs_spec", None)
     needs_structured = bool(policy_spec is not None and getattr(policy_spec, "kind", "vector") != "vector")
 
     raw_stats: list[tuple[Sim2RealPerturbation, EpisodeEvalStats]] = []
-    for idx, pert in enumerate(suite):
-        def _make_perturbed_env(_pert: Sim2RealPerturbation = pert, _idx: int = idx) -> Sim2RealWrapper:
+    for pert in suite:
+        def _make_perturbed_env(_pert: Sim2RealPerturbation = pert) -> Sim2RealWrapper:
             base: UniversalGymAdapter = ensure_gym_env(env_or_factory, structured_obs=needs_structured)
-            return Sim2RealWrapper(base, _pert, seed=seed + _idx * 31)
+            return Sim2RealWrapper(base, _pert, seed=seed)
 
-        est = evaluate_policy_episodes(_make_perturbed_env, policy_fn, num_episodes=num_episodes, seed=seed + idx * 100)
+        est = evaluate_policy_episodes(_make_perturbed_env, policy_fn, num_episodes=num_episodes, seed=seed)
         raw_stats.append((pert, est))
 
     nom_pert, nom_est = raw_stats[0]
@@ -278,6 +282,10 @@ def evaluate_sim2real_envelope(
     red_flags: list[str] = []
     if worst_retention < float(min_retention_ratio):
         red_flags.append("sim2real_degradation_exceeds_threshold")
+    if any(not np.isfinite(v) for v in cost_vals):
+        red_flags.append("sim2real_nonfinite_cost")
+    if cost_limit is not None and len(cost_vals) != len(scenarios):
+        red_flags.append("sim2real_missing_scenario_cost")
     if cost_limit is not None and max_cost is not None and max_cost > float(cost_limit):
         red_flags.append("sim2real_safety_cost_breach")
 

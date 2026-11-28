@@ -605,7 +605,7 @@ def sample_batched_eps_greedy_q(
                 m_t = torch.as_tensor(mask_batch, device=device, dtype=torch.bool)
                 has_valid = m_t.any(dim=1, keepdim=True)
                 safe_m = torch.where(has_valid, m_t, torch.ones_like(m_t))
-                q_all = q_all.masked_fill(~safe_m, -1e9)
+                q_all = q_all.masked_fill(~safe_m, -torch.inf)
             greedy = q_all.argmax(dim=1).cpu().numpy()
         acts[need_greedy] = greedy[need_greedy]
     return acts
@@ -718,7 +718,9 @@ def run_value_based_loop(
         )
         sb = env.step_batch(acts)
         valid_count = int(np.sum(sb.valid_transition))
-        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards
+        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards
+        if sb.final_action_masks is not None:
+            saw_action_mask = True
         replay.add_batch(
             obs,
             acts,
@@ -726,7 +728,7 @@ def run_value_based_loop(
             sb.final_obs,
             sb.terminateds,
             valid_mask=sb.valid_transition,
-            next_action_masks=sb.action_masks,
+            next_action_masks=sb.final_action_masks,
         )
         steps += valid_count
 
@@ -902,7 +904,7 @@ def run_offpolicy_continuous_loop(
 
         sb = env.step_batch(acts)
         valid_count = int(np.sum(sb.valid_transition))
-        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards
+        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards
         replay.add_batch(obs, acts, train_rewards, sb.final_obs, sb.terminateds, valid_mask=sb.valid_transition)
         steps += valid_count
 
@@ -996,6 +998,23 @@ def setup_offline_run(
 ) -> OfflineRunContext:
     """Create OfflineRunContext with inferred/stored ObsSpec, RMS stats, optional eval env, and CheckpointManager."""
     from wannado.drl.core.wrappers import ensure_gym_env
+
+    if dataset.is_discrete:
+        actions = np.asarray(dataset.actions)
+        if actions.shape != (len(dataset),) or not np.issubdtype(actions.dtype, np.integer):
+            raise ValueError("Discrete offline actions must be a one-dimensional array of integer indices.")
+        if np.any((actions < 0) | (actions >= dataset.action_dim)):
+            raise ValueError("A recorded action is outside the discrete action space.")
+        for key in ("action_masks", "next_action_masks"):
+            if key not in dataset.extra:
+                continue
+            masks = np.asarray(dataset.extra[key], dtype=np.bool_)
+            if masks.shape != (len(dataset), dataset.action_dim):
+                raise ValueError(f"{key} must have shape (num_transitions, action_dim).")
+            if key == "action_masks" and not masks[np.arange(len(dataset)), actions].all():
+                raise ValueError("A recorded action is forbidden by its action_mask.")
+            if key == "next_action_masks" and not (masks.any(axis=1) | np.asarray(dataset.terminateds, dtype=np.bool_)).all():
+                raise ValueError("A nonterminal transition has no feasible successor action in next_action_masks.")
 
     obs_spec = dataset.resolved_obs_spec
     action_meta = {

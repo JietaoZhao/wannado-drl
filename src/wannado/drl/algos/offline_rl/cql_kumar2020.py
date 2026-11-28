@@ -188,7 +188,8 @@ def train_cql(
         )
 
         masks_raw = dataset.extra.get("action_masks")
-        next_masks_raw = dataset.extra.get("next_action_masks", masks_raw)
+        # An absent successor mask leaves that state unrestricted. Current masks describe b_obs only.
+        next_masks_raw = dataset.extra.get("next_action_masks")
         masks_all = np.asarray(masks_raw, dtype=np.bool_) if masks_raw is not None else None
         next_masks_all = np.asarray(next_masks_raw, dtype=np.bool_) if next_masks_raw is not None else None
 
@@ -206,7 +207,7 @@ def train_cql(
                     b_nmask = torch.as_tensor(next_masks_all[idx], device=dev, dtype=torch.bool)
                     has_valid = b_nmask.any(dim=1, keepdim=True)
                     safe_mask = torch.where(has_valid, b_nmask, torch.ones_like(b_nmask))
-                    q_next_all = q_next_all.masked_fill(~safe_mask, -1e9)
+                    q_next_all = q_next_all.masked_fill(~safe_mask, -torch.inf)
                 td_target = b_rew + cfg.gamma * (1.0 - b_term) * q_next_all.max(dim=1).values
             q_all = q_net(b_obs)
             q_data = q_all.gather(1, b_act.unsqueeze(1)).squeeze(1)
@@ -215,8 +216,7 @@ def train_cql(
             q_for_lse = q_all
             if masks_all is not None:
                 b_mask = torch.as_tensor(masks_all[idx], device=dev, dtype=torch.bool)
-                b_mask = b_mask.scatter(1, b_act.unsqueeze(1), True)
-                q_for_lse = q_for_lse.masked_fill(~b_mask, -1e9)
+                q_for_lse = q_for_lse.masked_fill(~b_mask, -torch.inf)
             cql_pen = (torch.logsumexp(q_for_lse, dim=1) - q_data).mean()
             loss = td_loss + cfg.cql_alpha * cql_pen
 

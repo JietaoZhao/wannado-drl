@@ -314,7 +314,7 @@ def train_sac_lagrangian(
 
         sb = env.step_batch(acts)
         valid_count = int(np.sum(sb.valid_transition))
-        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards
+        train_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards
         step_costs, step_has_cost = extract_batch_costs(
             sb.infos,
             env.num_envs,

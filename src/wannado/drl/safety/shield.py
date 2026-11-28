@@ -30,6 +30,23 @@ class LinearConstraintSpec:
         return a_arr, b_arr
 
 
+def _unit_halfspaces(rows: np.ndarray, offsets: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """Normalize half-spaces for residuals in units of action-space distance."""
+    if not np.isfinite(rows).all() or not np.isfinite(offsets).all():
+        return None
+
+    # Rescale before computing norms, so equivalent constraints with small coefficients survive.
+    scale = np.max(np.abs(rows), axis=1)
+    nonzero = scale > 0
+    if np.any(offsets[~nonzero] < 0):
+        return None
+    rows = rows[nonzero] / scale[nonzero, None]
+    norms = np.linalg.norm(rows, axis=1)
+    rows = rows / norms[:, None]
+    offsets = offsets[nonzero] / scale[nonzero] / norms
+    return rows, offsets
+
+
 def _max_polytope_violation(
     x: np.ndarray,
     low: np.ndarray | None,
@@ -37,18 +54,20 @@ def _max_polytope_violation(
     a_mat: np.ndarray | None,
     b_vec: np.ndarray | None,
 ) -> float:
+    if not np.all(np.isfinite(x)):
+        return float("inf")
     viol = 0.0
     if low is not None:
-        fin_l = np.isfinite(low)
-        if np.any(fin_l):
-            viol = max(viol, float(np.max(np.maximum(0.0, low[fin_l] - x[fin_l]))))
+        viol = max(viol, float(np.max(low - x)))
     if high is not None:
-        fin_h = np.isfinite(high)
-        if np.any(fin_h):
-            viol = max(viol, float(np.max(np.maximum(0.0, x[fin_h] - high[fin_h]))))
+        viol = max(viol, float(np.max(x - high)))
     if a_mat is not None and b_vec is not None and a_mat.size > 0:
         a_2d = np.atleast_2d(a_mat)
-        viol = max(viol, float(np.max(np.maximum(0.0, a_2d @ x - b_vec))))
+        normalized = _unit_halfspaces(a_2d, b_vec)
+        if normalized is None:
+            return float("inf")
+        rows, offsets = normalized
+        viol = max(viol, float(np.max(rows @ x - offsets, initial=0.0)))
     return viol
 
 
@@ -68,60 +87,47 @@ def project_box_and_polytope(
     without external QP solver dependencies.
     """
     x = np.asarray(action, dtype=np.float64).reshape(-1).copy()
-    lo = np.asarray(low, dtype=np.float64).reshape(-1) if low is not None else None
-    hi = np.asarray(high, dtype=np.float64).reshape(-1) if high is not None else None
+    if not x.size or max_iters < 1 or not np.isfinite(tol) or tol < 0:
+        raise ValueError("Expected a nonempty action, positive iteration budget and finite tolerance.")
+    lo = np.broadcast_to(-np.inf if low is None else low, x.shape)
+    hi = np.broadcast_to(np.inf if high is None else high, x.shape)
+    if (not np.isfinite(x).all() or np.isnan(lo).any() or np.isnan(hi).any()
+            or np.any(lo > hi) or np.isposinf(lo).any() or np.isneginf(hi).any()):
+        return x.astype(np.float32), False
+    if (A is None) != (b is None):
+        raise ValueError("Half-space matrix and offsets must be supplied together.")
+    if A is None or (np.size(A) == 0 and np.size(b) == 0):
+        clipped = np.clip(x, lo, hi).astype(np.float32)
+        return clipped, _max_polytope_violation(clipped, lo, hi, None, None) <= tol
 
-    if A is None or b is None or np.asarray(A).size == 0:
-        if lo is not None:
-            x = np.where(np.isfinite(lo), np.maximum(x, lo), x)
-        if hi is not None:
-            x = np.where(np.isfinite(hi), np.minimum(x, hi), x)
-        return x.astype(np.float32), True
+    rows = np.atleast_2d(np.asarray(A, dtype=np.float64))
+    offsets = np.asarray(b, dtype=np.float64).reshape(-1)
+    if rows.shape != (offsets.size, x.size):
+        raise ValueError("Half-space dimensions must match the offsets and action.")
+    normalized = _unit_halfspaces(rows, offsets)
+    if normalized is None:
+        return np.clip(x, lo, hi).astype(np.float32), False
+    rows, offsets = normalized
+    corrections = np.zeros(len(rows))
+    box_correction = np.zeros_like(x)
+    for _ in range(max_iters):
+        for i, row in enumerate(rows):
+            y = x + corrections[i] * row
+            corrections[i] = max(0.0, float(row @ y - offsets[i]))
+            x = y - corrections[i] * row
+        y = x + box_correction
+        x = np.clip(y, lo, hi)
+        box_correction = y - x
 
-    a_mat = np.atleast_2d(np.asarray(A, dtype=np.float64))
-    b_vec = np.asarray(b, dtype=np.float64).reshape(-1)
-    m = a_mat.shape[0]
-    row_norms_sq = np.sum(a_mat * a_mat, axis=1)
-
-    # Increments for Dykstra's cyclic half-space + box projection (m half-spaces + 1 box)
-    p_hs = np.zeros((m, x.shape[0]), dtype=np.float64)
-    p_box = np.zeros_like(x)
-
-    def _clip_box(vec: np.ndarray) -> np.ndarray:
-        out = vec.copy()
-        if lo is not None:
-            out = np.where(np.isfinite(lo), np.maximum(out, lo), out)
-        if hi is not None:
-            out = np.where(np.isfinite(hi), np.minimum(out, hi), out)
-        return out
-
-    x = _clip_box(x)
-    for _ in range(max(1, int(max_iters))):
-        for i in range(m):
-            denom = float(row_norms_sq[i])
-            if denom <= 1e-12:
-                continue
-            y_i = x + p_hs[i]
-            excess = float(np.dot(a_mat[i], y_i) - b_vec[i])
-            if excess > 0.0:
-                x_new = y_i - (excess / denom) * a_mat[i]
-            else:
-                x_new = y_i
-            p_hs[i] = y_i - x_new
-            x = x_new
-
-        y_box = x + p_box
-        x_box = _clip_box(y_box)
-        p_box = y_box - x_box
-        x = x_box
-
-        if _max_polytope_violation(x, lo, hi, a_mat, b_vec) <= tol:
-            return x.astype(np.float32), True
-
-    # Final hard box clamp + feasibility check
-    x = _clip_box(x)
-    feasible = _max_polytope_violation(x, lo, hi, a_mat, b_vec) <= max(tol, 1e-4)
-    return x.astype(np.float32), feasible
+        # Dykstra's dual corrections must be normals at the same feasible output.
+        # Primal feasibility alone can stop on a non-nearest point.
+        result = x.astype(np.float32)
+        residual = rows @ result.astype(np.float64) - offsets
+        if (np.all(residual <= tol)
+                and np.all(np.minimum(corrections, np.abs(residual)) <= tol)
+                and _max_polytope_violation(result, lo, hi, None, None) <= tol):
+            return result, True
+    return x.astype(np.float32), False
 
 
 class CostCriticSafetyFilter:
@@ -151,14 +157,7 @@ class CostCriticSafetyFilter:
             return torch.max(out[0], out[1]).reshape(())
         return out.reshape(())
 
-    def project(
-        self,
-        obs: Any,
-        action: np.ndarray,
-        *,
-        low: np.ndarray | None = None,
-        high: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, float, bool]:
+    def _observation_tensor(self, obs: Any) -> Any:
         obs_proc = self.obs_rms.normalize(obs) if self.obs_rms is not None else obs
         if self.obs_spec is not None:
             obs_t: Any = obs_to_tensor(obs_proc, self.obs_spec, self.device, add_batch_dim=True)
@@ -166,17 +165,37 @@ class CostCriticSafetyFilter:
             obs_t = {k: torch.as_tensor(v, dtype=torch.float32, device=self.device).unsqueeze(0) for k, v in obs_proc.items()}
         else:
             obs_t = torch.as_tensor(obs_proc, dtype=torch.float32, device=self.device).reshape(1, -1)
+        return obs_t
 
-        act_np = np.asarray(action, dtype=np.float32).reshape(-1).copy()
+    def violation(self, obs: Any, action: np.ndarray) -> float:
+        with torch.no_grad():
+            act = torch.as_tensor(action, dtype=torch.float32, device=self.device).reshape(1, -1)
+            excess = float(self._eval_q_cost(self._observation_tensor(obs), act).item()) - self.step_cost_limit
+        return max(0.0, excess) if np.isfinite(excess) else float("inf")
+
+    @torch.inference_mode(False)
+    @torch.enable_grad()
+    def project(
+        self, obs: Any, action: np.ndarray, *,
+        low: np.ndarray | None = None, high: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float, bool]:
+        obs_t = self._observation_tensor(obs)
+        act_np, box_ok = project_box_and_polytope(action, low, high)
+        if not box_ok:
+            return act_np, float("inf"), False
         a_cur = torch.as_tensor(act_np, dtype=torch.float32, device=self.device).unsqueeze(0)
 
         for _ in range(self.max_proj_steps):
             a_var = a_cur.detach().clone().requires_grad_(True)
             q_val = self._eval_q_cost(obs_t, a_var)
             excess = float(q_val.item()) - self.step_cost_limit
+            if not np.isfinite(excess):
+                return act_np, float("inf"), False
             if excess <= 1e-6:
                 return a_var.detach().squeeze(0).cpu().numpy(), max(0.0, excess), True
-            grad = torch.autograd.grad(q_val, a_var)[0]
+            grad = torch.autograd.grad(q_val, a_var, allow_unused=True)[0] if q_val.requires_grad else None
+            if grad is None or not torch.isfinite(grad).all():
+                break
             grad_norm_sq = float(torch.sum(grad * grad).item())
             if grad_norm_sq <= 1e-12:
                 break
@@ -185,9 +204,8 @@ class CostCriticSafetyFilter:
             a_next_np, _ = project_box_and_polytope(a_next.squeeze(0).cpu().numpy(), low=low, high=high)
             a_cur = torch.as_tensor(a_next_np, dtype=torch.float32, device=self.device).unsqueeze(0)
 
-        with torch.no_grad():
-            final_excess = max(0.0, float(self._eval_q_cost(obs_t, a_cur).item()) - self.step_cost_limit)
         out_np = a_cur.detach().squeeze(0).cpu().numpy().astype(np.float32)
+        final_excess = self.violation(obs, out_np)
         return out_np, final_excess, final_excess <= 1e-3
 
 
@@ -207,6 +225,11 @@ class CBFActionFilter:
         self.alpha_cbf = float(alpha_cbf)
         self.fd_eps = float(fd_eps)
 
+    def violation(self, obs: Any, action: np.ndarray) -> float:
+        rhs = (1.0 - self.alpha_cbf) * float(self.barrier_fn(obs))
+        gap = rhs - float(self.barrier_fn(self.next_state_fn(obs, action)))
+        return max(0.0, gap) if np.isfinite(gap) else float("inf")
+
     def project(
         self,
         obs: Any,
@@ -215,7 +238,10 @@ class CBFActionFilter:
         low: np.ndarray | None = None,
         high: np.ndarray | None = None,
     ) -> tuple[np.ndarray, float, bool]:
-        a_np = np.asarray(action, dtype=np.float64).reshape(-1).copy()
+        clipped, box_ok = project_box_and_polytope(action, low, high)
+        if not box_ok:
+            return clipped, float("inf"), False
+        a_np = clipped.astype(np.float64)
         h_curr = float(self.barrier_fn(obs))
         rhs_min = (1.0 - self.alpha_cbf) * h_curr
 
@@ -223,6 +249,8 @@ class CBFActionFilter:
             nxt = self.next_state_fn(obs, a_np.astype(np.float32))
             h_next = float(self.barrier_fn(nxt))
             violation = rhs_min - h_next
+            if not np.isfinite(violation):
+                return a_np.astype(np.float32), float("inf"), False
             if violation <= 1e-6:
                 return a_np.astype(np.float32), 0.0, True
 
@@ -243,13 +271,11 @@ class CBFActionFilter:
             )
             a_np = np.asarray(a_proj, dtype=np.float64)
             if ok:
-                nxt_after = self.next_state_fn(obs, a_np.astype(np.float32))
-                post_viol = max(0.0, rhs_min - float(self.barrier_fn(nxt_after)))
+                post_viol = self.violation(obs, a_np.astype(np.float32))
                 if post_viol <= 1e-5:
                     return a_np.astype(np.float32), post_viol, True
 
-        nxt_fin = self.next_state_fn(obs, a_np.astype(np.float32))
-        post_viol = max(0.0, rhs_min - float(self.barrier_fn(nxt_fin)))
+        post_viol = self.violation(obs, a_np.astype(np.float32))
         return a_np.astype(np.float32), post_viol, post_viol <= 1e-3
 
 
@@ -329,7 +355,7 @@ class RuntimeSafetyShield:
                 self.fallback_count += 1
                 return int(valid[0])
             self.max_post_constraint_violation = max(self.max_post_constraint_violation, 1.0)
-            return act_int
+            raise RuntimeError("Safety shield received an empty feasible action mask.")
 
         # Continuous action guarding (box bounds, slew-rate, linear polytope, Cost Critic, CBF)
         orig = np.asarray(raw_act, dtype=np.float32).reshape(-1).copy()
@@ -344,31 +370,29 @@ class RuntimeSafetyShield:
             lo = slew_lo if lo is None else np.maximum(lo, slew_lo)
             hi = slew_hi if hi is None else np.minimum(hi, slew_hi)
 
-        feasible = True
-        post_viol = 0.0
-        if self.linear_constraints is not None or lo is not None or hi is not None:
-            a_mat, b_vec = self.linear_constraints.resolve(obs, info_dict) if self.linear_constraints is not None else (None, None)
-            safe, poly_ok = project_box_and_polytope(safe, low=lo, high=hi, A=a_mat, b=b_vec)
-            feasible = feasible and poly_ok
-            post_viol = max(post_viol, _max_polytope_violation(safe.astype(np.float64), lo, hi, a_mat, b_vec))
+        a_mat, b_vec = self.linear_constraints.resolve(obs, info_dict) if self.linear_constraints else (None, None)
 
-        if self.cost_critic_filter is not None:
-            safe, cost_v, cost_ok = self.cost_critic_filter.project(obs, safe, low=lo, high=hi)
-            feasible = feasible and cost_ok
-            post_viol = max(post_viol, cost_v)
+        def final_violation(candidate: np.ndarray) -> tuple[float, bool]:
+            linear = _max_polytope_violation(candidate.astype(np.float64), lo, hi, a_mat, b_vec)
+            cost = self.cost_critic_filter.violation(obs, candidate) if self.cost_critic_filter else 0.0
+            barrier = self.cbf_filter.violation(obs, candidate) if self.cbf_filter else 0.0
+            return max(linear, cost, barrier), linear <= 1e-6 and max(cost, barrier) <= 1e-3
 
-        if self.cbf_filter is not None:
-            safe, cbf_v, cbf_ok = self.cbf_filter.project(obs, safe, low=lo, high=hi)
-            feasible = feasible and cbf_ok
-            post_viol = max(post_viol, cbf_v)
-
-        if not feasible and self.fallback_policy_fn is not None:
-            fb_raw = np.asarray(self.fallback_policy_fn(obs, info_dict), dtype=np.float32).reshape(safe.shape)
-            safe, _ = project_box_and_polytope(fb_raw, low=lo, high=hi)
+        safe, projected = project_box_and_polytope(safe, lo, hi, a_mat, b_vec)
+        if projected and self.cost_critic_filter is not None:
+            safe, _, _ = self.cost_critic_filter.project(obs, safe, low=lo, high=hi)
+        if projected and self.cbf_filter is not None:
+            safe, _, _ = self.cbf_filter.project(obs, safe, low=lo, high=hi)
+        post_viol, feasible = final_violation(safe)
+        if not (projected and feasible) and self.fallback_policy_fn is not None:
+            fallback = np.asarray(self.fallback_policy_fn(obs, info_dict), dtype=np.float32).reshape(safe.shape)
+            safe, projected = project_box_and_polytope(fallback, lo, hi, a_mat, b_vec)
+            post_viol, feasible = final_violation(safe)
             self.fallback_count += 1
-            if self.linear_constraints is not None:
-                a_mat, b_vec = self.linear_constraints.resolve(obs, info_dict)
-                post_viol = _max_polytope_violation(safe.astype(np.float64), lo, hi, a_mat, b_vec)
+        if not (projected and feasible):
+            self.shield_interventions += 1
+            self.max_post_constraint_violation = max(self.max_post_constraint_violation, post_viol)
+            raise RuntimeError("Safety shield could not certify an action under all configured constraints.")
 
         proj_l2 = float(np.linalg.norm(safe - orig))
         if proj_l2 > 1e-6:

@@ -156,6 +156,10 @@ def train_monte_carlo(
             obs = next_obs
             done = bool(term or trunc)
 
+        # A training-budget cutoff supplies no complete return for this prefix.
+        if not done:
+            break
+
         # [AI-Prompt Hook]: Replace backward G_t accumulation below with TD(lambda) eligibility traces or n-step returns.
         g = 0.0
         first_visit_idx: dict[tuple[tuple[int, ...], int], int] = {}
@@ -171,7 +175,7 @@ def train_monte_carlo(
                 lr = cfg.alpha if cfg.alpha is not None else (1.0 / visit_counts[s_k][a_k])
                 q_table[s_k][a_k] += lr * (g - q_table[s_k][a_k])
 
-        if ep_idx % max(1, 10) == 0 or steps >= cfg.total_timesteps:
+        if not learning_curve or ep_idx % max(1, 10) == 0 or steps >= cfg.total_timesteps:
             learning_curve.append({"step": float(steps), "episode_return": float(ep_ret), "epsilon": float(eps)})
 
     def policy_fn(obs_in: np.ndarray, info_in: dict[str, Any] | None = None) -> int:

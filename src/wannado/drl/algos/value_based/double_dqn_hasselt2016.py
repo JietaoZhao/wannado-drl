@@ -160,7 +160,7 @@ def train_double_dqn(
             if b_next_mask is not None:
                 valid_row = b_next_mask.any(dim=1, keepdim=True)
                 safe_mask = torch.where(valid_row, b_next_mask, torch.ones_like(b_next_mask))
-                online_next_q = online_next_q.masked_fill(~safe_mask, -1e9)
+                online_next_q = online_next_q.masked_fill(~safe_mask, -torch.inf)
             best_next_act = online_next_q.argmax(dim=1, keepdim=True)
             next_q = target_net(b_next).gather(1, best_next_act).squeeze(1)
             td_target = b_rew + cfg.gamma * (1.0 - b_term) * next_q

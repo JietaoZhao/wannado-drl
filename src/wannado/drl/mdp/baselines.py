@@ -8,7 +8,13 @@ from typing import Any
 import numpy as np
 
 from wannado.drl.core.types import EpisodeEvalStats
-from wannado.drl.core.wrappers import MultiAgentEnvAdapter, SequenceTaskEnv, UniversalGymAdapter, ensure_gym_env
+from wannado.drl.core.wrappers import (
+    MultiAgentEnvAdapter,
+    SequenceTaskEnv,
+    UniversalGymAdapter,
+    ensure_gym_env,
+    sample_box_action,
+)
 
 
 def evaluate_policy_episodes(
@@ -157,11 +163,7 @@ def evaluate_random_baseline(
             return int(rng.integers(0, env.action_dim))
         if env.action_nvec is not None:
             return np.asarray([int(rng.integers(0, k)) for k in env.action_nvec], dtype=np.int64)
-        low_raw = env.action_low if env.action_low is not None else np.full(env.action_dim, -1.0, dtype=np.float32)
-        high_raw = env.action_high if env.action_high is not None else np.full(env.action_dim, 1.0, dtype=np.float32)
-        low = np.where(np.isfinite(low_raw), low_raw, -1.0)
-        high = np.where(np.isfinite(high_raw), high_raw, 1.0)
-        return rng.uniform(low, high).astype(np.float32)
+        return sample_box_action(rng, env.action_dim, env.action_low, env.action_high)
 
     return evaluate_policy_episodes(env, _random_policy, num_episodes=num_episodes, seed=seed)
 

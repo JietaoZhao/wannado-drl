@@ -165,7 +165,7 @@ def train_vdn(
             with torch.no_grad():
                 q_vals = q_net(torch.as_tensor(obs_arr, device=dev, dtype=torch.float32))
                 if has_m:
-                    q_vals = q_vals.masked_fill(~torch.as_tensor(mask_arr, device=dev, dtype=torch.bool), -1e9)
+                    q_vals = q_vals.masked_fill(~torch.as_tensor(mask_arr, device=dev, dtype=torch.bool), -torch.inf)
                 acts_arr = q_vals.argmax(dim=1).cpu().numpy()
 
         act_dict = {a: int(acts_arr[i]) for i, a in enumerate(env.agents)}
@@ -217,7 +217,7 @@ def train_vdn(
                 nq_all = target_net(b_no.view(-1, in_dim)).view(cfg.batch_size, env.num_agents, env.action_dim)
                 has_v = b_nm.any(dim=2, keepdim=True)
                 safe_nm = torch.where(has_v, b_nm, torch.ones_like(b_nm))
-                nq_all = nq_all.masked_fill(~safe_nm, -1e9)
+                nq_all = nq_all.masked_fill(~safe_nm, -torch.inf)
                 nq_tot = nq_all.max(dim=2).values.sum(dim=1)
                 td_target = b_r + cfg.gamma * (1.0 - b_t) * nq_tot
 

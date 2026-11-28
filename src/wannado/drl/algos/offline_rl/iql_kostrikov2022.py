@@ -130,6 +130,12 @@ def train_iql_offline(
 ) -> TrainResult:
     """Train Implicit Q-Learning (IQL) purely from an OfflineTransitionDataset."""
     cfg = config or IQLConfig()
+    if not 0.0 < cfg.expectile < 1.0:
+        raise ValueError("expectile must be strictly between 0 and 1.")
+    if not np.isfinite(cfg.awr_beta) or cfg.awr_beta < 0.0:
+        raise ValueError("awr_beta must be finite and nonnegative.")
+    if not np.isfinite(cfg.max_awr_weight) or cfg.max_awr_weight <= 0.0:
+        raise ValueError("max_awr_weight must be finite and positive.")
     rng = set_global_seed(cfg.seed)
     dev = resolve_device(cfg.device)
     n_data = len(dataset)
@@ -292,8 +298,8 @@ def train_iql_offline(
                 weights = torch.exp(cfg.awr_beta * adv).clamp(max=cfg.max_awr_weight)
             logits_b = actor_logits(b_obs)
             if masks_all is not None:
-                b_mask = torch.as_tensor(masks_all[idx], device=dev, dtype=torch.bool).scatter(1, b_act.unsqueeze(1), True)
-                logits_b = logits_b.masked_fill(~b_mask, -1e9)
+                b_mask = torch.as_tensor(masks_all[idx], device=dev, dtype=torch.bool)
+                logits_b = logits_b.masked_fill(~b_mask, -torch.inf)
             log_probs = Categorical(logits=logits_b).log_prob(b_act)
             actor_loss = -(weights * log_probs).mean()
             actor_opt.zero_grad()

@@ -51,14 +51,15 @@ def eval_mode(model: Any) -> Iterator[None]:
     elif isinstance(model, (list, tuple)):
         modules = [v for v in model if isinstance(v, nn.Module)]
 
-    prev_states = [m.training for m in modules]
+    prev_states = {child: child.training for root in modules for child in root.modules()}
     for m in modules:
         m.eval()
     try:
         yield
     finally:
-        for m, was_train in zip(modules, prev_states):
-            m.train(was_train)
+        for child, was_training in prev_states.items():
+            if child.training != was_training:
+                child.train(was_training)
 
 
 def polyak_update(source: nn.Module, target: nn.Module, tau: float) -> None:
@@ -73,6 +74,14 @@ def hard_update(source: nn.Module, target: nn.Module) -> None:
     target.load_state_dict(source.state_dict())
 
 
+def normalize_advantages(advantages: torch.Tensor) -> torch.Tensor:
+    """Standardize a batch while preserving a singleton's learning signal."""
+    if advantages.numel() < 2:
+        return advantages
+    std, mean = torch.std_mean(advantages)
+    return (advantages - mean) / (std + 1e-8)
+
+
 def explained_variance(y_pred: np.ndarray, y_true: np.ndarray) -> float:
     """Compute 1 - Var(y_true - y_pred) / Var(y_true) to diagnose critic value fit."""
     var_y = float(np.var(y_true))
@@ -81,13 +90,28 @@ def explained_variance(y_pred: np.ndarray, y_true: np.ndarray) -> float:
     return float(1.0 - np.var(y_true - y_pred) / var_y)
 
 
+def offline_eval_score(diagnostics: Mapping[str, Any]) -> float | None:
+    """Select the same primary OPE estimate as evaluate_offline_ope, including older logs."""
+    for key in ("ope_wdr_return", "ope_fqe_value", "ope_wis_return"):
+        if diagnostics.get(key) is not None:
+            return float(diagnostics[key])
+    return None
+
+
+def _finite_scores(values: Sequence[float]) -> np.ndarray:
+    scores = np.asarray(values, dtype=np.float64).reshape(-1)
+    if not np.all(np.isfinite(scores)):
+        raise ValueError("Seed scores must be finite.")
+    return scores
+
+
 def compute_iqm(values: Sequence[float]) -> float:
     """Compute Interquartile Mean (IQM) per Agarwal et al. (NeurIPS 2021).
 
     Drops the bottom 25% and top 25% of seed scores (with fractional interpolation
     on small sample sizes) to resist both lucky outliers and catastrophic seed outliers.
     """
-    arr = np.sort(np.asarray(values, dtype=np.float64))
+    arr = np.sort(_finite_scores(values))
     n = len(arr)
     if n == 0:
         return 0.0
@@ -118,6 +142,13 @@ def _iqm_weights(n: int) -> np.ndarray:
     return w / max(float(np.sum(w)), 1e-12)
 
 
+def validate_bootstrap_options(ci_level: float, n_bootstrap: int) -> None:
+    if not 0.0 < ci_level < 1.0:
+        raise ValueError("ci_level must lie strictly between zero and one.")
+    if isinstance(n_bootstrap, bool) or not isinstance(n_bootstrap, (int, np.integer)) or n_bootstrap < 1:
+        raise ValueError("n_bootstrap must be a positive integer.")
+
+
 def bootstrap_iqm_ci(
     values: Sequence[float],
     *,
@@ -125,8 +156,9 @@ def bootstrap_iqm_ci(
     ci_level: float = 0.95,
     seed: int = 42,
 ) -> tuple[float, float, float]:
-    """Compute IQM with stratified percentile bootstrap confidence interval (Agarwal et al., NeurIPS 2021)."""
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    """Compute single-task IQM with a seed-level percentile bootstrap confidence interval (Agarwal et al., NeurIPS 2021)."""
+    validate_bootstrap_options(ci_level, n_bootstrap)
+    arr = _finite_scores(values)
     n = int(arr.size)
     if n == 0:
         return 0.0, 0.0, 0.0
@@ -135,11 +167,11 @@ def bootstrap_iqm_ci(
         return point, point, point
 
     rng = np.random.default_rng(seed)
-    b = max(100, int(n_bootstrap))
+    b = int(n_bootstrap)
     idx_mat = rng.integers(0, n, size=(b, n))
     sorted_boot = np.sort(arr[idx_mat], axis=1)
     boot_iqms = np.sum(sorted_boot * _iqm_weights(n)[None, :], axis=1)
-    alpha = max(1e-4, 1.0 - float(ci_level))
+    alpha = 1.0 - float(ci_level)
     lo = float(np.quantile(boot_iqms, 0.5 * alpha))
     hi = float(np.quantile(boot_iqms, 1.0 - 0.5 * alpha))
     return float(point), lo, hi
@@ -153,7 +185,8 @@ def bootstrap_mean_ci(
     seed: int = 42,
 ) -> tuple[float, float, float]:
     """Compute sample mean with deterministic percentile bootstrap confidence interval."""
-    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    validate_bootstrap_options(ci_level, n_bootstrap)
+    arr = _finite_scores(values)
     n = int(arr.size)
     if n == 0:
         return 0.0, 0.0, 0.0
@@ -162,10 +195,10 @@ def bootstrap_mean_ci(
         return point, point, point
 
     rng = np.random.default_rng(seed)
-    b = max(100, int(n_bootstrap))
+    b = int(n_bootstrap)
     idx_mat = rng.integers(0, n, size=(b, n))
     boot_means = np.mean(arr[idx_mat], axis=1)
-    alpha = max(1e-4, 1.0 - float(ci_level))
+    alpha = 1.0 - float(ci_level)
     lo = float(np.quantile(boot_means, 0.5 * alpha))
     hi = float(np.quantile(boot_means, 1.0 - 0.5 * alpha))
     return point, lo, hi
@@ -180,35 +213,33 @@ def probability_of_improvement(
     seed: int = 42,
 ) -> dict[str, float]:
     """Compute Mann-Whitney P(A > B) and bootstrap 95% CI per rliable (Agarwal et al., NeurIPS 2021)."""
-    a = np.asarray(scores_a, dtype=np.float64).reshape(-1)
-    b = np.asarray(scores_b, dtype=np.float64).reshape(-1)
+    validate_bootstrap_options(ci_level, n_bootstrap)
+    a = _finite_scores(scores_a)
+    b = _finite_scores(scores_b)
     if a.size == 0 or b.size == 0:
         return {"prob": 0.5, "ci_low": 0.0, "ci_high": 1.0, "significant": 0.0}
 
-    diff = a[:, None] - b[None, :]
-    p_obs = float(np.mean((diff > 1e-12).astype(np.float64) + 0.5 * (np.abs(diff) <= 1e-12).astype(np.float64)))
+    def superiority(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        return np.mean((left > right) + 0.5 * (left == right), axis=(-2, -1))
 
-    if a.size == 1 and b.size == 1:
-        return {"prob": p_obs, "ci_low": p_obs, "ci_high": p_obs, "significant": float(abs(p_obs - 0.5) > 1e-6)}
+    p_obs = float(superiority(a[:, None], b[None, :]))
+
+    if min(a.size, b.size) == 1:
+        return {"prob": p_obs, "ci_low": 0.0, "ci_high": 1.0, "significant": 0.0}
 
     rng = np.random.default_rng(seed)
-    n_boot = max(100, int(n_bootstrap))
+    n_boot = int(n_bootstrap)
     idx_a = rng.integers(0, a.size, size=(n_boot, a.size))
     idx_b = rng.integers(0, b.size, size=(n_boot, b.size))
 
     if a.size * b.size <= 512:
-        diff_boot = a[idx_a][:, :, None] - b[idx_b][:, None, :]
-        probs = np.mean(
-            (diff_boot > 1e-12).astype(np.float64) + 0.5 * (np.abs(diff_boot) <= 1e-12).astype(np.float64),
-            axis=(1, 2),
-        )
+        probs = superiority(a[idx_a][:, :, None], b[idx_b][:, None, :])
     else:
         probs = np.empty(n_boot, dtype=np.float64)
         for bi in range(n_boot):
-            d_i = a[idx_a[bi]][:, None] - b[idx_b[bi]][None, :]
-            probs[bi] = float(np.mean((d_i > 1e-12) + 0.5 * (np.abs(d_i) <= 1e-12)))
+            probs[bi] = superiority(a[idx_a[bi]][:, None], b[idx_b[bi]][None, :])
 
-    alpha = max(1e-4, 1.0 - float(ci_level))
+    alpha = 1.0 - float(ci_level)
     lo = float(np.quantile(probs, 0.5 * alpha))
     hi = float(np.quantile(probs, 1.0 - 0.5 * alpha))
     sig = float(lo > 0.5 or hi < 0.5)
@@ -224,7 +255,7 @@ def compute_performance_profile(
 ) -> dict[str, Any]:
     """Compute rliable-style score distribution profiles tau -> P(score >= tau)."""
     arrays: dict[str, np.ndarray] = {
-        str(k): np.asarray(v, dtype=np.float64).reshape(-1)
+        str(k): _finite_scores(v)
         for k, v in scores_by_algo.items()
         if len(v) > 0
     }
@@ -262,7 +293,7 @@ def compute_performance_profile(
 
 def aggregate_seed_stats(values: Sequence[float]) -> dict[str, float]:
     """Return mean, std, median, IQM, min, max, and 95% Bootstrap CIs over multi-seed scores."""
-    arr = np.asarray(values, dtype=np.float64)
+    arr = _finite_scores(values)
     if arr.size == 0:
         return {
             "mean": 0.0,

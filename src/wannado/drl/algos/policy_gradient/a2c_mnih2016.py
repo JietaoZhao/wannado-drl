@@ -33,7 +33,7 @@ from wannado.drl.core.buffers import RolloutBuffer
 from wannado.drl.core.networks import ContinuousActorCritic
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import explained_variance, resolve_device, set_global_seed
+from wannado.drl.core.utils import explained_variance, normalize_advantages, resolve_device, set_global_seed
 
 META = AlgoMeta(
     id="a2c",
@@ -196,7 +196,7 @@ def train_a2c(
 
             sb = env.step_batch(act_env)
             valid_count = int(np.sum(sb.valid_transition))
-            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards.copy()
+            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards.copy()
             trunc_mask = sb.valid_transition & sb.truncateds & (~sb.terminateds)
             if np.any(trunc_mask):
                 trunc_raw = slice_obs(sb.final_obs, trunc_mask)
@@ -241,15 +241,14 @@ def train_a2c(
 
         b_obs, b_act, _, b_adv, b_ret, b_mask, b_vals = buffer.flatten_batch(dev)
         if b_adv.numel() == 0:
-            break
+            continue
         if env.is_discrete or env.action_nvec is not None:
             _, new_lp, entropy, new_val = net.get_action_and_value(b_obs, action=b_act, action_mask=b_mask)
         else:
             _, new_lp, entropy, new_val = net.get_action_and_value(b_obs, action=b_act)
 
         # [AI-Prompt Hook]: Single-step policy gradient loss; replace with clipped surrogate for PPO.
-        if b_adv.numel() > 1:
-            b_adv = (b_adv - b_adv.mean()) / (b_adv.std() + 1e-8)
+        b_adv = normalize_advantages(b_adv)
         pg_loss = -(new_lp * b_adv).mean()
         v_loss = 0.5 * F.mse_loss(new_val, b_ret)
         loss = pg_loss + cfg.vf_coef * v_loss - cfg.ent_coef * entropy.mean()

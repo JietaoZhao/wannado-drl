@@ -167,7 +167,11 @@ def train_gspo(
             seq_obj = torch.min(seq_ratio * adv_t, clipped_seq_ratio * adv_t)
 
             mean_ref_diff = ((ref_lps - new_lps) * valid_mask).sum(dim=1) / seq_lengths
-            kl_seq = torch.exp(mean_ref_diff.clamp(-5.0, 5.0)) - mean_ref_diff - 1.0
+            # Preserve k3's sign and gradient direction when limiting its exponential tail.
+            # Above the existing log-ratio cap, continue along the tangent at the boundary.
+            capped = mean_ref_diff.clamp(max=5.0)
+            slope = torch.expm1(capped)
+            kl_seq = slope - capped + (mean_ref_diff - capped) * slope
             loss = -(seq_obj - cfg.kl_coef * kl_seq).mean()
 
             optimizer.zero_grad()

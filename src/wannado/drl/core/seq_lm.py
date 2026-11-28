@@ -53,6 +53,8 @@ class LoRALinear(nn.Module):
     ) -> None:
         super().__init__()
         self.base_layer = base_layer
+        self.in_features = base_layer.in_features
+        self.out_features = base_layer.out_features
         for p in self.base_layer.parameters():
             p.requires_grad_(False)
         self.rank = max(1, int(rank))
@@ -206,10 +208,9 @@ class CausalLMPolicyAdapter(nn.Module):
             kwargs["use_cache"] = True
             if past_key_values is not None:
                 kwargs["past_key_values"] = past_key_values
-        try:
+        # Draw and rescore actions under the same policy (dropout off, gradients available).
+        with eval_mode(self.backbone):
             out = self.backbone(input_ids, **kwargs)
-        except TypeError:
-            out = self.backbone(input_ids)
         return self._unpack_logits_and_kv(out)
 
     def _build_attn_mask(self, input_ids: torch.Tensor) -> torch.Tensor | None:
@@ -251,7 +252,8 @@ class CausalLMPolicyAdapter(nn.Module):
                     past_key_values=past_kv,
                     use_cache=True,
                 )
-            logits = logits_seq[:, -1, :] / max(float(temperature), 1e-4)
+            next_logits = AutoregressiveSeqPolicy.last_prompt_logits(logits_seq, attn) if step_idx == 0 else logits_seq[:, -1]
+            logits = next_logits / max(float(temperature), 1e-4)
             dist = Categorical(logits=logits)
             tok = logits.argmax(dim=-1) if deterministic else dist.sample()
             lp = dist.log_prob(tok)
@@ -278,8 +280,14 @@ class CausalLMPolicyAdapter(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute token-level log-probs and entropies on ``responses`` given ``prompts``."""
         full_seq = torch.cat([prompts, responses], dim=1)
-        logits = self.forward_logits(full_seq[:, :-1])
-        resp_logits = logits[:, prompts.shape[1] - 1 :, :] / max(float(temperature), 1e-4)
+        inputs = full_seq[:, :-1]
+        prompt_mask = self._build_attn_mask(prompts)
+        attention_mask = None
+        if prompt_mask is not None:
+            attention_mask = torch.cat([prompt_mask, torch.ones_like(responses[:, :-1])], dim=1)
+        logits, _ = self._call_backbone(inputs, attention_mask=attention_mask)
+        first = AutoregressiveSeqPolicy.last_prompt_logits(logits[:, :prompts.shape[1]], prompt_mask)
+        resp_logits = torch.cat([first[:, None], logits[:, prompts.shape[1]:]], dim=1) / max(float(temperature), 1e-4)
         dist = Categorical(logits=resp_logits)
         return dist.log_prob(responses), dist.entropy()
 
@@ -291,6 +299,8 @@ def wrap_sequence_policy(
     eos_token_id: int | None = None,
 ) -> Any:
     """Wrap arbitrary HF/LoRA CausalLM into ``CausalLMPolicyAdapter`` while passing native adapters through."""
+    if isinstance(policy, AutoregressiveSeqPolicy) and eos_token_id is not None:
+        policy.eos_token_id = int(eos_token_id)
     if hasattr(policy, "sequence_logprobs_and_entropy") and hasattr(policy, "generate") and hasattr(policy, "forward_logits"):
         return policy
     if isinstance(policy, nn.Module):
@@ -318,10 +328,9 @@ def build_ref_logprob_fn(
 
         return _explicit_ref
 
-    disable_hook = getattr(model, "disable_adapter", None)
-    inner_disable = getattr(getattr(model, "backbone", None), "disable_adapter", None)
-    if callable(disable_hook) or callable(inner_disable):
-        ctx_fn = disable_hook if callable(disable_hook) else inner_disable
+    adapter_owner = model.backbone if isinstance(model, CausalLMPolicyAdapter) else model
+    ctx_fn = getattr(adapter_owner, "disable_adapter", None)
+    if callable(ctx_fn):
 
         def _lora_zero_copy_ref(prompts_t: torch.Tensor, resps_t: torch.Tensor, temperature: float) -> tuple[torch.Tensor, torch.Tensor]:
             with eval_mode(model), ctx_fn(), torch.no_grad():  # type: ignore[misc]
@@ -368,6 +377,8 @@ class SequencePolicyBundle:
         self.prompt_len = int(prompt_len)
         self.max_response_len = int(max_response_len)
         self.eos_token_id = int(eos_token_id) if eos_token_id is not None else None
+        if isinstance(model, AutoregressiveSeqPolicy):
+            model.eos_token_id = self.eos_token_id
         self.pad_token_id = int(pad_token_id) if pad_token_id is not None else None
         self.embed_dim = int(embed_dim)
         self.hidden_dim = int(hidden_dim)

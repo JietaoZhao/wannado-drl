@@ -35,7 +35,7 @@ from wannado.drl.core.buffers import RolloutBuffer
 from wannado.drl.core.networks import ContinuousActorCritic
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import explained_variance, resolve_device, set_global_seed
+from wannado.drl.core.utils import explained_variance, normalize_advantages, resolve_device, set_global_seed
 
 META = AlgoMeta(
     id="ppo",
@@ -207,7 +207,7 @@ def train_ppo(
 
             sb = env.step_batch(act_env)
             valid_count = int(np.sum(sb.valid_transition))
-            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards.copy()
+            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards.copy()
             trunc_mask = sb.valid_transition & sb.truncateds & (~sb.terminateds)
             if np.any(trunc_mask):
                 trunc_raw = slice_obs(sb.final_obs, trunc_mask)
@@ -243,7 +243,7 @@ def train_ppo(
                     ctx.ckpt_mgr.log_scalars(steps, {"train/episode_return": float(ep_ret)})
             obs, mask_batch = sb.obs, sb.action_masks
 
-        if buffer.ptr == 0 or buffer.ptr * env.num_envs < 2:
+        if buffer.ptr == 0:
             break
         next_proc = obs_rms.normalize(obs) if obs_rms is not None else obs
         with torch.no_grad():
@@ -262,7 +262,7 @@ def train_ppo(
                 with torch.no_grad():
                     kl_hist.append(float(((ratio - 1.0) - log_ratio).mean().item()))
 
-                mb_adv_n = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
+                mb_adv_n = normalize_advantages(mb_adv)
                 # [AI-Prompt Hook]: PPO-Clip surrogate; customize asymmetric Clip-Higher or KL penalty here.
                 pg_loss1 = -mb_adv_n * ratio
                 pg_loss2 = -mb_adv_n * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)

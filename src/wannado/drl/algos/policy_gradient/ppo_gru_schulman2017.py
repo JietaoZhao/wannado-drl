@@ -31,10 +31,10 @@ from wannado.drl.core.algo_helpers import (
     setup_online_run,
 )
 from wannado.drl.core.buffers import RolloutBuffer
-from wannado.drl.core.networks import MultiCategorical, RecurrentActorCriticGRU
+from wannado.drl.core.networks import MultiCategorical, RecurrentActorCriticGRU, mask_action_scores
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import explained_variance, resolve_device, set_global_seed
+from wannado.drl.core.utils import explained_variance, normalize_advantages, resolve_device, set_global_seed
 
 META = AlgoMeta(
     id="ppo_gru",
@@ -216,7 +216,7 @@ def train_ppo_gru(
 
             sb = env.step_batch(act_env)
             valid_count = int(np.sum(sb.valid_transition))
-            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards.copy()
+            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards.copy()
             trunc_mask = sb.valid_transition & sb.truncateds & (~sb.terminateds)
             if np.any(trunc_mask):
                 trunc_raw = slice_obs(sb.final_obs, trunc_mask)
@@ -259,7 +259,7 @@ def train_ppo_gru(
             obs, mask_batch = sb.obs, sb.action_masks
 
         n = buffer.ptr
-        if n < 2:
+        if n == 0:
             break
         next_proc = obs_rms.normalize(obs) if obs_rms is not None else obs
         with torch.no_grad():
@@ -289,9 +289,9 @@ def train_ppo_gru(
         b_mask = torch.as_tensor(buffer.action_masks[:n], device=dev, dtype=torch.bool) if buffer.action_masks is not None else None
 
         valid_bool = b_valid > 0.5
-        if bool(valid_bool.sum().item()) > 1:
-            adv_valid = b_adv[valid_bool]
-            b_adv = (b_adv - adv_valid.mean()) / (adv_valid.std() + 1e-8)
+        if not valid_bool.any():
+            continue
+        b_adv[valid_bool] = normalize_advantages(b_adv[valid_bool])
 
         # [AI-Prompt Hook]: Unroll full (T, B) sequence through GRU with done_seq episode-boundary resets.
         for _ in range(cfg.update_epochs):
@@ -300,14 +300,14 @@ def train_ppo_gru(
             if env.is_discrete:
                 logits = net.actor(feats)
                 if b_mask is not None:
-                    logits = logits.masked_fill(~b_mask, -1e8)
+                    logits = mask_action_scores(logits, b_mask)
                 dist: Any = Categorical(logits=logits)
                 new_lp = dist.log_prob(b_act)
                 entropy = dist.entropy()
             elif net.action_nvec is not None:
                 logits = net.actor(feats)
                 if b_mask is not None and b_mask.shape[-1] == logits.shape[-1]:
-                    logits = logits.masked_fill(~b_mask, -1e8)
+                    logits = mask_action_scores(logits, b_mask, net.action_nvec)
                 dist = MultiCategorical(torch.split(logits, list(net.action_nvec), dim=-1))
                 new_lp = dist.log_prob(b_act)
                 entropy = dist.entropy()

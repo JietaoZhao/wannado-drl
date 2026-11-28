@@ -16,6 +16,21 @@ from torch.distributions.kl import kl_divergence, register_kl
 from wannado.drl.core.obs_spec import LeafObsSpec, ObsSpec, vector_obs_spec
 
 
+def mask_action_scores(
+    scores: torch.Tensor,
+    mask: torch.Tensor,
+    nvec: Sequence[int] | None = None,
+) -> torch.Tensor:
+    """Exclude illegal actions; an empty categorical head retains its uniform fallback."""
+    if nvec:
+        heads = zip(torch.split(scores, list(nvec), dim=-1), torch.split(mask, list(nvec), dim=-1), strict=True)
+        return torch.cat([mask_action_scores(part, legal) for part, legal in heads], dim=-1)
+    legal = mask.bool()
+    masked = torch.where(legal.any(dim=-1, keepdim=True), scores.masked_fill(~legal, float("-inf")), 0.0)
+    # Center legal logits before Categorical normalizes (large finite offsets erase log normalizers).
+    return masked - masked.amax(dim=-1, keepdim=True)
+
+
 def _resolve_obs_spec(obs_dim_or_spec: int | ObsSpec) -> ObsSpec:
     if isinstance(obs_dim_or_spec, ObsSpec):
         return obs_dim_or_spec
@@ -198,7 +213,7 @@ class SetAttentionExtractor(nn.Module):
             scores = self.attn_score(h).squeeze(-1)
             if valid_mask is not None:
                 any_valid = valid_mask.any(dim=-1, keepdim=True)
-                scores = scores.masked_fill(~valid_mask, -1e9)
+                scores = mask_action_scores(scores, valid_mask)
                 weights = torch.softmax(scores, dim=-1) * any_valid.to(scores.dtype)
             else:
                 weights = torch.softmax(scores, dim=-1)
@@ -419,7 +434,7 @@ class DiscreteActorCritic(nn.Module):
     def get_dist(self, obs: Any, action_mask: torch.Tensor | None = None) -> Categorical:
         logits = self.actor(self._encode(obs))
         if action_mask is not None:
-            logits = logits.masked_fill(~action_mask.bool(), -1e8)
+            logits = mask_action_scores(logits, action_mask.bool())
         return Categorical(logits=logits)
 
     def get_action_and_value(
@@ -432,7 +447,7 @@ class DiscreteActorCritic(nn.Module):
         feat = self._encode(obs)
         logits = self.actor(feat)
         if action_mask is not None:
-            logits = logits.masked_fill(~action_mask.bool(), -1e8)
+            logits = mask_action_scores(logits, action_mask.bool())
         dist = Categorical(logits=logits)
         if action is None:
             action = dist.logits.argmax(dim=-1) if deterministic else dist.sample()
@@ -516,7 +531,7 @@ class MultiDiscreteActorCritic(nn.Module):
     def get_dist(self, obs: Any, action_mask: torch.Tensor | None = None) -> MultiCategorical:
         logits = self.actor(self._encode(obs))
         if action_mask is not None and action_mask.shape[-1] == logits.shape[-1]:
-            logits = logits.masked_fill(~action_mask.bool(), -1e8)
+            logits = mask_action_scores(logits, action_mask.bool(), self.action_nvec)
         splits = torch.split(logits, list(self.action_nvec), dim=-1)
         return MultiCategorical(splits)
 
@@ -530,7 +545,7 @@ class MultiDiscreteActorCritic(nn.Module):
         feat = self._encode(obs)
         logits = self.actor(feat)
         if action_mask is not None and action_mask.shape[-1] == logits.shape[-1]:
-            logits = logits.masked_fill(~action_mask.bool(), -1e8)
+            logits = mask_action_scores(logits, action_mask.bool(), self.action_nvec)
         dist = MultiCategorical(torch.split(logits, list(self.action_nvec), dim=-1))
         if action is None:
             action = dist.argmax_action() if deterministic else dist.sample()
@@ -550,8 +565,8 @@ def _compute_affine_action_bounds(
         hi = np.asarray(action_high, dtype=np.float32).reshape(-1)
         if lo.shape == (action_dim,) and hi.shape == (action_dim,):
             finite = np.isfinite(lo) & np.isfinite(hi) & (hi > lo)
-            scale = np.where(finite, 0.5 * (hi - lo), 1.0).astype(np.float32)
-            bias = np.where(finite, 0.5 * (hi + lo), 0.0).astype(np.float32)
+            scale[finite] = 0.5 * hi[finite] - 0.5 * lo[finite]
+            bias[finite] = 0.5 * hi[finite] + 0.5 * lo[finite]
     return torch.as_tensor(scale, dtype=torch.float32), torch.as_tensor(bias, dtype=torch.float32)
 
 
@@ -693,12 +708,12 @@ class RecurrentActorCriticGRU(nn.Module):
         if self.is_discrete:
             logits = self.actor(feats)
             if action_mask is not None:
-                logits = logits.masked_fill(~action_mask.bool(), -1e8)
+                logits = mask_action_scores(logits, action_mask.bool())
             return Categorical(logits=logits)
         if self.action_nvec is not None:
             logits = self.actor(feats)
             if action_mask is not None and action_mask.shape[-1] == logits.shape[-1]:
-                logits = logits.masked_fill(~action_mask.bool(), -1e8)
+                logits = mask_action_scores(logits, action_mask.bool(), self.action_nvec)
             return MultiCategorical(torch.split(logits, list(self.action_nvec), dim=-1))
         mean = self.action_bias + self.action_scale * self.actor(feats)
         std = self.action_scale * torch.exp(self.actor_logstd.clamp(-5.0, 2.0)).expand_as(mean)
@@ -719,7 +734,7 @@ class RecurrentActorCriticGRU(nn.Module):
         if self.is_discrete:
             logits = self.actor(feat)
             if action_mask is not None:
-                logits = logits.masked_fill(~action_mask.bool(), -1e8)
+                logits = mask_action_scores(logits, action_mask.bool())
             disc_dist = Categorical(logits=logits)
             if action is None:
                 action = logits.argmax(dim=-1) if deterministic else disc_dist.sample()
@@ -727,7 +742,7 @@ class RecurrentActorCriticGRU(nn.Module):
         if self.action_nvec is not None:
             logits = self.actor(feat)
             if action_mask is not None and action_mask.shape[-1] == logits.shape[-1]:
-                logits = logits.masked_fill(~action_mask.bool(), -1e8)
+                logits = mask_action_scores(logits, action_mask.bool(), self.action_nvec)
             md_dist = MultiCategorical(torch.split(logits, list(self.action_nvec), dim=-1))
             if action is None:
                 action = md_dist.argmax_action() if deterministic else md_dist.sample()
@@ -912,7 +927,9 @@ class SquashedGaussianActor(nn.Module):
         x_t = mean if deterministic else dist.rsample()
         y_t = torch.tanh(x_t)
         action = y_t * self.action_scale + self.action_bias
-        log_prob = dist.log_prob(x_t) - torch.log(self.action_scale * (1.0 - y_t.pow(2)) + 1e-6)
+        # Evaluate log(1 - tanh(x)^2) before the squash rounds to exactly +/-1.
+        log_tanh_jacobian = 2.0 * (math.log(2.0) - x_t - F.softplus(-2.0 * x_t))
+        log_prob = dist.log_prob(x_t) - self.action_scale.log() - log_tanh_jacobian
         return action, log_prob.sum(dim=-1, keepdim=True)
 
 
@@ -1055,6 +1072,7 @@ class AutoregressiveSeqPolicy(nn.Module):
         self.max_seq_len = max_seq_len
         self.num_layers = max(1, int(num_layers))
         self.pad_token_id = pad_token_id
+        self.eos_token_id: int | None = None
         self.embed = nn.Embedding(vocab_size, embed_dim)
         self.pos_embed = nn.Embedding(max_seq_len, embed_dim)
         n_heads = 4 if embed_dim % 4 == 0 else (2 if embed_dim % 2 == 0 else 1)
@@ -1083,6 +1101,14 @@ class AutoregressiveSeqPolicy(nn.Module):
         out = self.encoder(x, mask=causal_mask, is_causal=True)
         return self.lm_head(self.ln(out))
 
+    @staticmethod
+    def last_prompt_logits(logits: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+        if mask is None:
+            return logits[:, -1]
+        positions = torch.arange(mask.shape[1], device=mask.device)
+        last = torch.where(mask.bool(), positions, -1).amax(dim=1)
+        return logits[torch.arange(logits.shape[0], device=logits.device), last]
+
     @torch.no_grad()
     def generate(
         self,
@@ -1095,11 +1121,20 @@ class AutoregressiveSeqPolicy(nn.Module):
         cur = prompts
         gen_tokens: list[torch.Tensor] = []
         gen_logprobs: list[torch.Tensor] = []
-        for _ in range(max_new_tokens):
-            logits = self.forward_logits(cur)[:, -1, :] / max(temperature, 1e-4)
+        finished = torch.zeros(prompts.shape[0], device=prompts.device, dtype=torch.bool)
+        mask = prompts != self.pad_token_id if self.pad_token_id is not None else None
+        for step in range(max_new_tokens):
+            scores = self.forward_logits(cur)
+            next_logits = self.last_prompt_logits(scores, mask) if step == 0 else scores[:, -1]
+            logits = next_logits / max(temperature, 1e-4)
             dist = Categorical(logits=logits)
             tok = logits.argmax(dim=-1) if deterministic else dist.sample()
             lp = dist.log_prob(tok)
+            if self.eos_token_id is not None:
+                fill_id = self.pad_token_id if self.pad_token_id is not None else self.eos_token_id
+                tok = torch.where(finished, torch.full_like(tok, fill_id), tok)
+                lp = torch.where(finished, torch.zeros_like(lp), lp)
+                finished = finished | (tok == self.eos_token_id)
             gen_tokens.append(tok.unsqueeze(1))
             gen_logprobs.append(lp.unsqueeze(1))
             cur = torch.cat([cur, tok.unsqueeze(1)], dim=1)
@@ -1115,7 +1150,9 @@ class AutoregressiveSeqPolicy(nn.Module):
         """Compute per-token log-probs and entropies for generated response positions."""
         full_seq = torch.cat([prompts, responses], dim=1)
         logits = self.forward_logits(full_seq[:, :-1])
-        resp_logits = logits[:, prompts.shape[1] - 1 :, :] / max(float(temperature), 1e-4)
+        mask = prompts != self.pad_token_id if self.pad_token_id is not None else None
+        first = self.last_prompt_logits(logits[:, :prompts.shape[1]], mask)
+        resp_logits = torch.cat([first[:, None], logits[:, prompts.shape[1]:]], dim=1) / max(float(temperature), 1e-4)
         dist = Categorical(logits=resp_logits)
         logprobs = dist.log_prob(responses)
         entropy = dist.entropy()

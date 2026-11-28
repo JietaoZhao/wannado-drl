@@ -128,15 +128,18 @@ class DictRunningMeanStd:
     def state_dict(self) -> dict[str, Any]:
         if self.single is not None:
             sd = self.single.state_dict()
+            sd["clip"] = self.clip
             sd["frozen"] = self.frozen
             return sd
         return {
             "is_dict": True,
+            "clip": self.clip,
             "frozen": self.frozen,
             "leaves": {k: sub.state_dict() for k, sub in self.leaves.items()},
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.clip = float(state.get("clip", self.clip))
         self.frozen = bool(state.get("frozen", True))
         if self.single is not None and "mean" in state:
             self.single.load_state_dict(state)
@@ -157,14 +160,20 @@ class RewardNormalizer:
         self.returns = np.zeros((self.num_envs,), dtype=np.float64)
         self.ret_rms = RunningMeanStd(())
 
-    def normalize_batch(self, rewards: np.ndarray, dones: np.ndarray) -> np.ndarray:
+    def normalize_batch(
+        self, rewards: np.ndarray, dones: np.ndarray, *, valid_mask: np.ndarray | None = None
+    ) -> np.ndarray:
         rew_arr = np.asarray(rewards, dtype=np.float64).reshape(self.num_envs)
         done_arr = np.asarray(dones, dtype=np.bool_).reshape(self.num_envs)
-        self.returns = self.returns * self.gamma * (~done_arr) + rew_arr
-        self.ret_rms.update(self.returns)
+        valid = np.ones(self.num_envs, dtype=np.bool_) if valid_mask is None else np.asarray(valid_mask, dtype=np.bool_).reshape(self.num_envs)
+        if not valid.any():
+            return np.zeros(self.num_envs, dtype=np.float32)
+        self.returns[valid] = self.returns[valid] * self.gamma + rew_arr[valid]
+        self.ret_rms.update(self.returns[valid])
+        self.returns[valid & done_arr] = 0.0
         scale = float(np.sqrt(float(self.ret_rms.var) + 1e-8))
         normed = np.clip(rew_arr / scale, -self.clip, self.clip)
-        return normed.astype(np.float32)
+        return np.where(valid, normed, 0.0).astype(np.float32)
 
     def state_dict(self) -> dict[str, Any]:
         return {"returns": self.returns.tolist(), "ret_rms": self.ret_rms.state_dict(), "gamma": self.gamma}
@@ -376,6 +385,17 @@ def _extract_vec_info(raw_info: Any, idx: int, num_envs: int) -> dict[str, Any]:
         else:
             out[ks] = v
     return out
+
+
+def _extract_vec_final_obs(raw_info: Any, idx: int) -> Any:
+    """Read the physical successor under both Gymnasium SAME_STEP key conventions."""
+    if isinstance(raw_info, dict):
+        for key in ("final_obs", "final_observation"):
+            if key in raw_info and raw_info[key] is not None:
+                flags = raw_info.get(f"_{key}")
+                if flags is None or bool(flags[idx]):
+                    return _extract_vec_slot(raw_info[key], idx)
+    return None
 
 
 def _extract_vec_final_info(raw_info: Any, idx: int, num_envs: int) -> dict[str, Any]:
@@ -695,12 +715,8 @@ class UniversalGymAdapter(gym.Env):
         elif isinstance(out, tuple) and len(out) == 5:
             raw_obs, rew, term, trunc, raw_info = out
             if self.is_vector_env:
-                final_obs = raw_info.get("final_observation") if isinstance(raw_info, dict) else None
-                final_flag = raw_info.get("_final_observation") if isinstance(raw_info, dict) else None
-                if final_obs is not None and (final_flag is None or bool(final_flag[0])):
-                    raw_obs = final_obs[0]
-                else:
-                    raw_obs = _extract_vec_slot(raw_obs, 0)
+                final_obs = _extract_vec_final_obs(raw_info, 0)
+                raw_obs = final_obs if final_obs is not None else _extract_vec_slot(raw_obs, 0)
                 reward = float(np.asarray(rew).reshape(-1)[0])
                 terminated = bool(np.asarray(term).reshape(-1)[0])
                 truncated = bool(np.asarray(trunc).reshape(-1)[0])
@@ -751,6 +767,22 @@ class UniversalGymAdapter(gym.Env):
         return obs_out, reward, terminated, truncated, info
 
 
+def sample_box_action(rng: np.random.Generator, dim: int, low: np.ndarray | None, high: np.ndarray | None) -> np.ndarray:
+    """Draw a random control within each Box interval, including half-infinite intervals."""
+    lo = np.broadcast_to(-1.0 if low is None else low, (dim,))
+    hi = np.broadcast_to(1.0 if high is None else high, (dim,))
+    both = np.isfinite(lo) & np.isfinite(hi)
+    lower = np.isfinite(lo) & ~np.isfinite(hi)
+    upper = ~np.isfinite(lo) & np.isfinite(hi)
+    unbounded = ~np.isfinite(lo) & ~np.isfinite(hi)
+    sample = np.empty(dim, dtype=np.float32)
+    sample[both] = rng.uniform(lo[both], hi[both])
+    sample[lower] = lo[lower] + rng.exponential(size=lower.sum())
+    sample[upper] = hi[upper] - rng.exponential(size=upper.sum())
+    sample[unbounded] = rng.normal(size=unbounded.sum())
+    return sample
+
+
 def ensure_gym_env(
     env_or_factory: Any,
     *,
@@ -787,6 +819,7 @@ class VectorStepBatch:
     action_masks: np.ndarray | None
     completed_episodes: list[tuple[float, int]]
     infos: list[dict[str, Any]]
+    final_action_masks: np.ndarray | None = None  # Feasibility at final_obs for Bellman targets.
 
 
 def _extract_batch_action_masks(
@@ -1004,6 +1037,8 @@ class VectorizedEnvAdapter:
             self._running_ep_len[0] += 1
             done_0 = bool(term or trunc)
             final_single = self._single_obs_to_batch(o_next)
+            final_mask = info.get("action_mask")
+            final_masks = np.array(final_mask, dtype=np.bool_).reshape(1, self.action_dim) if final_mask is not None else None
             if done_0:
                 completed.append((float(self._running_ep_ret[0]), int(self._running_ep_len[0])))
                 self._running_ep_ret[0] = 0.0
@@ -1027,6 +1062,7 @@ class VectorizedEnvAdapter:
                 action_masks=masks,
                 completed_episodes=completed,
                 infos=[step_info],
+                final_action_masks=final_masks,
             )
 
         env_acts = self._format_actions_for_env(actions)
@@ -1075,15 +1111,6 @@ class VectorizedEnvAdapter:
                         self._running_ep_len[i] = 0
                         self._pending_reset[i] = True
         else:
-            final_raw = None
-            final_flag = None
-            if isinstance(raw_info, dict):
-                if "final_obs" in raw_info:
-                    final_raw = raw_info["final_obs"]
-                    final_flag = raw_info.get("_final_obs")
-                elif "final_observation" in raw_info:
-                    final_raw = raw_info["final_observation"]
-                    final_flag = raw_info.get("_final_observation")
             for i in range(self.num_envs):
                 self._running_ep_ret[i] += float(rew_arr[i])
                 self._running_ep_len[i] += 1
@@ -1091,8 +1118,9 @@ class VectorizedEnvAdapter:
                     completed.append((float(self._running_ep_ret[i]), int(self._running_ep_len[i])))
                     self._running_ep_ret[i] = 0.0
                     self._running_ep_len[i] = 0
-                    if final_raw is not None and (final_flag is None or bool(final_flag[i])) and final_raw[i] is not None:
-                        f_i = format_obs_single(final_raw[i], self.obs_spec)
+                    final_raw = _extract_vec_final_obs(raw_info, i)
+                    if final_raw is not None:
+                        f_i = format_obs_single(final_raw, self.obs_spec)
                         if isinstance(final_obs_batch, dict) and isinstance(f_i, dict):
                             for k in final_obs_batch:
                                 if k in f_i:
@@ -1106,12 +1134,24 @@ class VectorizedEnvAdapter:
             else None
         )
         infos: list[dict[str, Any]] = []
+        final_masks = masks.copy() if masks is not None and self.autoreset_mode == "same_step" and done_arr.any() else masks
         for i in range(self.num_envs):
             info_i = _extract_vec_info(raw_info, i, self.num_envs)
             if done_arr[i]:
                 fin_i = _extract_vec_final_info(raw_info, i, self.num_envs)
                 if fin_i:
                     info_i.update(fin_i)
+                if self.autoreset_mode == "same_step" and (self.is_discrete or self.action_nvec is not None):
+                    # Top-level observation and mask already belong to the reset episode.
+                    successor_mask = (
+                        self._action_mask_fn(slice_obs(final_obs_batch, i), fin_i)
+                        if self._action_mask_fn is not None
+                        else _extract_action_mask(None, fin_i, self.action_dim)
+                    )
+                    if successor_mask is not None or masks is not None:
+                        if final_masks is None:
+                            final_masks = np.ones((self.num_envs, self.action_dim), dtype=np.bool_)
+                        final_masks[i] = successor_mask if successor_mask is not None else True
             infos.append(info_i)
         return VectorStepBatch(
             obs=obs_batch,
@@ -1124,6 +1164,7 @@ class VectorizedEnvAdapter:
             action_masks=masks,
             completed_episodes=completed,
             infos=infos,
+            final_action_masks=final_masks,
         )
 
     def build_eval_env(self, eval_env_or_factory: Any | None = None) -> UniversalGymAdapter:
@@ -1268,12 +1309,12 @@ class MultiAgentEnvAdapter:
             m_a: Any = None
             if isinstance(info_masks, dict) and a in info_masks:
                 m_a = info_masks[a]
-            elif isinstance(raw_info, dict) and isinstance(raw_info.get(a), dict):
+            if m_a is None and isinstance(raw_info, dict) and isinstance(raw_info.get(a), dict):
                 ag_i = raw_info[a]
                 m_a = ag_i.get("action_mask", ag_i.get("avail_actions"))
-            elif isinstance(raw_obs.get(a), dict) and "action_mask" in raw_obs[a]:
+            if m_a is None and isinstance(raw_obs.get(a), dict) and "action_mask" in raw_obs[a]:
                 m_a = raw_obs[a]["action_mask"]
-            else:
+            if m_a is None:
                 fn = getattr(self.raw_env, "action_masks", None) or getattr(self.raw_env, "avail_actions", None)
                 if callable(fn):
                     try:
@@ -1413,6 +1454,26 @@ class OfflineTransitionDataset:
     extra: dict[str, Any] = field(default_factory=dict)
     obs_spec: ObsSpec | None = None
 
+    def __post_init__(self) -> None:
+        if isinstance(self.obs, dict):
+            if not self.obs or not isinstance(self.next_obs, dict) or self.obs.keys() != self.next_obs.keys():
+                raise ValueError("obs and next_obs must have the same non-empty Dict keys.")
+            observations = [(key, self.obs[key], self.next_obs[key]) for key in self.obs]
+        else:
+            observations = [("obs", self.obs, self.next_obs)]
+        n = len(self)
+        for key, obs, next_obs in observations:
+            shape = np.shape(obs)
+            if not shape or shape[0] != n or shape != np.shape(next_obs):
+                raise ValueError(f"Observation field {key!r} has inconsistent obs and next_obs shapes.")
+        row_fields = {"actions": self.actions, "rewards": self.rewards, "terminateds": self.terminateds}
+        for key in ("episode_ids", "truncateds", "behavior_probs", "action_masks", "next_action_masks", "group_labels"):
+            if key in self.extra:
+                row_fields[key] = self.extra[key]
+        for key, values in row_fields.items():
+            if not np.shape(values) or np.shape(values)[0] != n:
+                raise ValueError(f"{key} must have {n} transition rows.")
+
     @property
     def resolved_obs_spec(self) -> ObsSpec:
         if self.obs_spec is not None:
@@ -1487,6 +1548,12 @@ class OfflineTransitionDataset:
         if is_discrete is None:
             is_discrete = bool(np.issubdtype(act_raw.dtype, np.integer) and act_raw.ndim == 1)
         if is_discrete:
+            if act_raw.dtype.kind not in "biuf" or not np.all(np.isfinite(act_raw)):
+                raise ValueError("Discrete actions must be finite integer indices.")
+            if np.any(act_raw < 0) or np.any(act_raw != np.floor(act_raw)):
+                raise ValueError("Discrete actions must be nonnegative integer indices.")
+            if action_dim is not None and np.any(act_raw >= action_dim):
+                raise ValueError("Discrete actions must lie within the declared action space.")
             act_arr = act_raw.reshape(-1).astype(np.int64)
             inferred_dim = int(np.max(act_arr)) + 1 if act_arr.size else 2
             if action_masks is not None:
@@ -1676,6 +1743,9 @@ class OfflineTransitionDataset:
             "obs_spec": self.obs_spec.to_dict() if self.obs_spec is not None else None,
         }
         arrays["__meta_json__"] = np.frombuffer(json.dumps(meta, ensure_ascii=False).encode("utf-8"), dtype=np.uint8)
+        for key, value in arrays.items():
+            if value.dtype.hasobject:
+                raise ValueError(f"Field {key!r} has object dtype and cannot be saved without pickle.")
         np.savez_compressed(out, **arrays)  # type: ignore[arg-type]
         return out
 
@@ -1686,6 +1756,8 @@ class OfflineTransitionDataset:
         with np.load(in_path, allow_pickle=False) as zf:
             meta_bytes = zf["__meta_json__"].tobytes()
             meta = json.loads(meta_bytes.decode("utf-8"))
+            if meta.get("format") != "wannado_drl_offline_dataset_v1":
+                raise ValueError("Unrecognized offline dataset format.")
             if meta.get("obs_is_dict"):
                 obs_data: Any = {k: zf[f"obs__{k}"] for k in meta.get("obs_keys", [])}
                 next_obs_data: Any = {k: zf[f"next_obs__{k}"] for k in meta.get("obs_keys", [])}
@@ -1734,7 +1806,11 @@ class OfflineTransitionDataset:
             next_obs = d4rl_dict["next_observations"]
         else:
             obs_arr = np.asarray(obs)
+            if n and (not terms[-1] or np.any((timeouts > 0.5) & (terms <= 0.5))):
+                raise ValueError("next_observations are required for timeouts or a nonterminal final row.")
             next_obs = np.concatenate([obs_arr[1:], obs_arr[-1:]], axis=0)
+            # True terminal transitions have zero Bellman bootstrap.
+            next_obs[terms > 0.5] = obs_arr[terms > 0.5]
 
         ep_ids = np.zeros(n, dtype=np.int64)
         cur_ep = 0
@@ -1775,17 +1851,23 @@ class OfflineTransitionDataset:
             ep_act = np.asarray(ep.actions)
             ep_rew = np.asarray(ep.rewards, dtype=np.float32).reshape(-1)
             t_len = int(ep_rew.shape[0])
-            ep_term = np.asarray(getattr(ep, "terminations", getattr(ep, "terminateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)[:t_len]
-            ep_trunc = np.asarray(getattr(ep, "truncations", getattr(ep, "truncateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)[:t_len]
-
+            ep_term = np.asarray(getattr(ep, "terminations", getattr(ep, "terminateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)
+            ep_trunc = np.asarray(getattr(ep, "truncations", getattr(ep, "truncateds", np.zeros(t_len))), dtype=np.float32).reshape(-1)
+            if len(ep_act) != t_len or len(ep_term) != t_len or len(ep_trunc) != t_len:
+                raise ValueError(f"Minari episode {ep_idx} has inconsistent transition field lengths.")
+            leaves = ep_obs.values() if isinstance(ep_obs, dict) else [ep_obs]
+            if any(len(leaf) != t_len + 1 for leaf in leaves):
+                raise ValueError(f"Minari episode {ep_idx} requires T+1 observations for T actions.")
+            if t_len == 0:
+                continue
             if isinstance(ep_obs, dict):
-                obs_parts.append({k: np.asarray(v)[:t_len] for k, v in ep_obs.items()})
-                next_parts.append({k: np.asarray(v)[1 : t_len + 1] if len(v) > t_len else np.asarray(v)[:t_len] for k, v in ep_obs.items()})
+                obs_parts.append({k: np.asarray(v)[:-1] for k, v in ep_obs.items()})
+                next_parts.append({k: np.asarray(v)[1:] for k, v in ep_obs.items()})
             else:
                 arr = np.asarray(ep_obs)
-                obs_parts.append(arr[:t_len])
-                next_parts.append(arr[1 : t_len + 1] if arr.shape[0] > t_len else np.concatenate([arr[1:], arr[-1:]], axis=0)[:t_len])
-            act_parts.append(ep_act[:t_len])
+                obs_parts.append(arr[:-1])
+                next_parts.append(arr[1:])
+            act_parts.append(ep_act)
             rew_parts.append(ep_rew)
             term_parts.append(ep_term)
             trunc_parts.append(ep_trunc)

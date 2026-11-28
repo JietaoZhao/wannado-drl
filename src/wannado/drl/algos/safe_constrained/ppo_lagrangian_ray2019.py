@@ -37,7 +37,13 @@ from wannado.drl.core.buffers import RolloutBuffer
 from wannado.drl.core.networks import ContinuousActorCritic, ValueNetwork
 from wannado.drl.core.obs_spec import obs_to_tensor, slice_obs
 from wannado.drl.core.types import AlgoCitation, AlgoMeta, TrainResult
-from wannado.drl.core.utils import compute_gae, explained_variance, resolve_device, set_global_seed
+from wannado.drl.core.utils import (
+    compute_gae,
+    explained_variance,
+    normalize_advantages,
+    resolve_device,
+    set_global_seed,
+)
 
 META = AlgoMeta(
     id="ppo_lagrangian",
@@ -238,7 +244,7 @@ def train_ppo_lagrangian(
 
             sb = env.step_batch(act_env)
             valid_count = int(np.sum(sb.valid_transition))
-            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones) if ret_rms is not None else sb.rewards.copy()
+            step_rewards = ret_rms.normalize_batch(sb.rewards, sb.dones, valid_mask=sb.valid_transition) if ret_rms is not None else sb.rewards.copy()
             step_costs_raw, step_has_cost = extract_batch_costs(
                 sb.infos,
                 env.num_envs,
@@ -302,7 +308,7 @@ def train_ppo_lagrangian(
                     ctx.ckpt_mgr.log_scalars(steps, {"train/episode_return": float(ep_ret), "train/lambda": lagrange_lambda})
             obs, mask_batch = sb.obs, sb.action_masks
 
-        if buffer.ptr == 0 or buffer.ptr * env.num_envs < 2:
+        if buffer.ptr == 0:
             break
         n_roll = buffer.ptr
         next_proc = obs_rms.normalize(obs) if obs_rms is not None else obs
@@ -322,16 +328,12 @@ def train_ppo_lagrangian(
             dones=buffer.dones[:n_roll],
         )
 
-        # Dual ascent step on Lagrange multiplier using realized episode constraint violations
+        # [AI-Prompt Hook]: Dual ascent uses the measured total cost of completed episodes.
         if batch_ep_costs:
             j_cost = float(np.mean(batch_ep_costs))
-        else:
-            valid_c = costs_buf[:n_roll].reshape(-1)[buffer.valid_masks[:n_roll].reshape(-1) > 0.5]
-            j_cost = float(np.mean(valid_c) * cfg.n_steps) if valid_c.size else 0.0
-        # [AI-Prompt Hook]: Online primal-dual Lagrange multiplier update enforcing E[cost] <= cost_limit.
-        lagrange_lambda = float(
-            np.clip(lagrange_lambda + cfg.lagrange_lr * (j_cost - cfg.cost_limit), 0.0, cfg.max_lambda)
-        )
+            lagrange_lambda = float(
+                np.clip(lagrange_lambda + cfg.lagrange_lr * (j_cost - cfg.cost_limit), 0.0, cfg.max_lambda)
+            )
         lambda_hist.append(lagrange_lambda)
 
         obs_t, act_t, lp_t, adv_t, ret_t, mask_t, _ = buffer.flatten_batch(dev)
@@ -340,14 +342,14 @@ def train_ppo_lagrangian(
         c_ret_t = torch.as_tensor(c_ret_np.reshape(-1)[valid_flat], device=dev, dtype=torch.float32)
 
         total = int(lp_t.shape[0])
+        if total == 0:
+            continue
         mb_size = min(int(cfg.minibatch_size), total)
         for _ in range(cfg.update_epochs):
             indices = np.arange(total)
             rng.shuffle(indices)
             for start in range(0, total, mb_size):
                 idx = indices[start : start + mb_size]
-                if len(idx) < 2:
-                    continue
                 idx_t = torch.as_tensor(idx, device=dev, dtype=torch.long)
                 mb_obs = slice_obs(obs_t, idx_t)
                 mb_act = act_t[idx_t]
@@ -368,9 +370,11 @@ def train_ppo_lagrangian(
                 with torch.no_grad():
                     kl_hist.append(float(((ratio - 1.0) - log_ratio).mean().item()))
 
-                adv_r_n = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
-                c_std = float(mb_c_adv.std().item())
-                adv_c_n = (mb_c_adv - mb_c_adv.mean()) / max(c_std, 1e-2) if c_std > 1e-4 else torch.zeros_like(mb_c_adv)
+                adv_r_n = normalize_advantages(mb_adv)
+                adv_c_n = mb_c_adv
+                if mb_c_adv.numel() > 1:
+                    c_std = float(mb_c_adv.std().item())
+                    adv_c_n = (mb_c_adv - mb_c_adv.mean()) / max(c_std, 1e-2) if c_std > 1e-4 else torch.zeros_like(mb_c_adv)
                 # Normalized primal-dual advantage keeps gradient step size stable as lambda grows
                 comb_adv = (adv_r_n - lagrange_lambda * adv_c_n) / (1.0 + lagrange_lambda)
 
