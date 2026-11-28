@@ -2,6 +2,8 @@
 
 > Part of the **WannaDo** human–AI collaborative scientific research platform · **Release `v1.3.0`**
 
+*Wanna do a deep reinforcement learning project?*
+
 [![Version](https://img.shields.io/badge/version-1.3.0-2563eb)](pyproject.toml)
 [![Python](https://img.shields.io/badge/python-3.10%2B-0f766e)](pyproject.toml)
 [![Families](https://img.shields.io/badge/families-8%20RL%20taxonomy-7c3aed)](#8-family-algorithm-taxonomy--verified-lineage-30-algorithms)
